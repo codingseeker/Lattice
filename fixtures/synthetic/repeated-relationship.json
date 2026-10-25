@@ -1,0 +1,11 @@
+{
+  "schema_version": "1.0",
+  "objects": [
+    {"id": "SYN-USER-004", "type": "user"},
+    {"id": "SYN-GROUP-003", "type": "group"}
+  ],
+  "relationships": [
+    {"id": "SYN-REL-005", "source_id": "SYN-USER-004", "target_id": "SYN-GROUP-003", "type": "member_of"},
+    {"id": "SYN-REL-006", "source_id": "SYN-USER-004", "target_id": "SYN-GROUP-003", "type": "member_of"}
+  ]
+}

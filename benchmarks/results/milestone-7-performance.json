@@ -1,0 +1,502 @@
+{
+  "workers": [
+    {
+      "allocation_method": "peak additional Python allocations from separate tracemalloc run",
+      "dataset": {
+        "analysis_complete": true,
+        "analysis_configuration": {
+          "max_expansions": 100000,
+          "max_path_length": 1,
+          "max_paths": 10,
+          "mode": "structural"
+        },
+        "analysis_truncated": false,
+        "findings_produced": 10,
+        "graph_density": 0.00980296,
+        "input_bytes": 19524,
+        "input_sha256": "5ade5542fb7403fa9463542a505ad88ae2139c372787be544e7c851708bbee8c",
+        "measurements": {
+          "end_to_end_pipeline": {
+            "median_ms": 5.535,
+            "peak_python_allocation_kib": 565.976
+          },
+          "finding_generation": {
+            "median_ms": 1.307,
+            "peak_python_allocation_kib": 185.404
+          },
+          "graph_build": {
+            "median_ms": 1.384,
+            "peak_python_allocation_kib": 203.637
+          },
+          "json_serialization": {
+            "median_ms": 0.317,
+            "peak_python_allocation_kib": 107.471
+          },
+          "parse_validate": {
+            "median_ms": 1.851,
+            "peak_python_allocation_kib": 337.922
+          },
+          "path_analysis": {
+            "median_ms": 0.495,
+            "peak_python_allocation_kib": 46.268
+          },
+          "report_assembly": {
+            "median_ms": 1.778,
+            "peak_python_allocation_kib": 185.404
+          }
+        },
+        "objects": 101,
+        "paths_returned": 10,
+        "pipeline_complete": true,
+        "pipeline_findings": 10,
+        "pipeline_paths": 10,
+        "pipeline_report_bytes": 45424,
+        "pipeline_truncated": false,
+        "process_peak_rss_kib": 47512.0,
+        "relationships": 100,
+        "report_bytes": 45424,
+        "stop_reason": null,
+        "workload": "star; one source; up to ten requested targets"
+      },
+      "environment": {
+        "implementation": "CPython",
+        "networkx": "3.7",
+        "platform": "Linux-7.2.11-100.fc43.x86_64-x86_64-with-glibc2.42",
+        "pydantic": "2.13.5",
+        "python": "3.14.8",
+        "typer": "0.27.2"
+      },
+      "repeats": 3,
+      "rss_method": "fresh uninstrumented process high-water RSS; includes interpreter and imports",
+      "source": {
+        "code_fingerprint_sha256": "a02d7559ff2a727688baecd932c2332c21096c9cc7fe2dacda3810069683a081",
+        "git_revision": null,
+        "source_file_sha256": {
+          "benchmarks/benchmark_pipeline.py": "90717677046e13cd9a7551a8cbf4eb13e681f4923a6fb95bcc350f1d406bf924",
+          "src/lattice/analysis.py": "4413831f337a9f35e33f240e770aa41f082acc74e7ba5aae4107364189121d67",
+          "src/lattice/findings.py": "b46b9190820cb68e87661f6eae049634692f00495f2982c5a1209ee207192144",
+          "src/lattice/graph.py": "75885d5859c440298660ebf5852e7b0eab2d83f127c5cae143d88145cbd93326",
+          "src/lattice/input.py": "f1924855342d99e210cac4c2ce9bec553188e8379cadee5edc5d37009f6a429d",
+          "src/lattice/models.py": "319d04c5f933ca0f2fb6e8cd59aa0fd5016fca8d7eb058a5c782dc78710935d1",
+          "src/lattice/reporting.py": "29de5d9e209b5d5a8f88a2fd7298c2348caff57af1df41c76d8efefbf6c4f9c9"
+        }
+      },
+      "timing_method": "median perf_counter wall time; timing runs without tracemalloc"
+    },
+    {
+      "allocation_method": "peak additional Python allocations from separate tracemalloc run",
+      "dataset": {
+        "analysis_complete": true,
+        "analysis_configuration": {
+          "max_expansions": 100000,
+          "max_path_length": 1,
+          "max_paths": 10,
+          "mode": "structural"
+        },
+        "analysis_truncated": false,
+        "findings_produced": 10,
+        "graph_density": 0.000998,
+        "input_bytes": 194124,
+        "input_sha256": "13716e5b63dd95e93378055d17db3892bafcee20d3e6321698af58c562e2a2a4",
+        "measurements": {
+          "end_to_end_pipeline": {
+            "median_ms": 49.76,
+            "peak_python_allocation_kib": 4575.302
+          },
+          "finding_generation": {
+            "median_ms": 9.882,
+            "peak_python_allocation_kib": 1039.436
+          },
+          "graph_build": {
+            "median_ms": 12.324,
+            "peak_python_allocation_kib": 1972.828
+          },
+          "json_serialization": {
+            "median_ms": 0.36,
+            "peak_python_allocation_kib": 107.473
+          },
+          "parse_validate": {
+            "median_ms": 18.337,
+            "peak_python_allocation_kib": 3096.211
+          },
+          "path_analysis": {
+            "median_ms": 4.01,
+            "peak_python_allocation_kib": 244.971
+          },
+          "report_assembly": {
+            "median_ms": 13.187,
+            "peak_python_allocation_kib": 1039.436
+          }
+        },
+        "objects": 1001,
+        "paths_returned": 10,
+        "pipeline_complete": true,
+        "pipeline_findings": 10,
+        "pipeline_paths": 10,
+        "pipeline_report_bytes": 45425,
+        "pipeline_truncated": false,
+        "process_peak_rss_kib": 51820.0,
+        "relationships": 1000,
+        "report_bytes": 45425,
+        "stop_reason": null,
+        "workload": "star; one source; up to ten requested targets"
+      },
+      "environment": {
+        "implementation": "CPython",
+        "networkx": "3.7",
+        "platform": "Linux-7.2.11-100.fc43.x86_64-x86_64-with-glibc2.42",
+        "pydantic": "2.13.5",
+        "python": "3.14.8",
+        "typer": "0.27.2"
+      },
+      "repeats": 3,
+      "rss_method": "fresh uninstrumented process high-water RSS; includes interpreter and imports",
+      "source": {
+        "code_fingerprint_sha256": "a02d7559ff2a727688baecd932c2332c21096c9cc7fe2dacda3810069683a081",
+        "git_revision": null,
+        "source_file_sha256": {
+          "benchmarks/benchmark_pipeline.py": "90717677046e13cd9a7551a8cbf4eb13e681f4923a6fb95bcc350f1d406bf924",
+          "src/lattice/analysis.py": "4413831f337a9f35e33f240e770aa41f082acc74e7ba5aae4107364189121d67",
+          "src/lattice/findings.py": "b46b9190820cb68e87661f6eae049634692f00495f2982c5a1209ee207192144",
+          "src/lattice/graph.py": "75885d5859c440298660ebf5852e7b0eab2d83f127c5cae143d88145cbd93326",
+          "src/lattice/input.py": "f1924855342d99e210cac4c2ce9bec553188e8379cadee5edc5d37009f6a429d",
+          "src/lattice/models.py": "319d04c5f933ca0f2fb6e8cd59aa0fd5016fca8d7eb058a5c782dc78710935d1",
+          "src/lattice/reporting.py": "29de5d9e209b5d5a8f88a2fd7298c2348caff57af1df41c76d8efefbf6c4f9c9"
+        }
+      },
+      "timing_method": "median perf_counter wall time; timing runs without tracemalloc"
+    },
+    {
+      "allocation_method": "peak additional Python allocations from separate tracemalloc run",
+      "dataset": {
+        "analysis_complete": true,
+        "analysis_configuration": {
+          "max_expansions": 100000,
+          "max_path_length": 1,
+          "max_paths": 10,
+          "mode": "structural"
+        },
+        "analysis_truncated": false,
+        "findings_produced": 10,
+        "graph_density": 0.00019992,
+        "input_bytes": 970124,
+        "input_sha256": "9c067dfd24871ce0389671a8dc10f90e71173517146d0f9869df0c032cac60a5",
+        "measurements": {
+          "end_to_end_pipeline": {
+            "median_ms": 270.967,
+            "peak_python_allocation_kib": 22851.562
+          },
+          "finding_generation": {
+            "median_ms": 55.632,
+            "peak_python_allocation_kib": 6302.428
+          },
+          "graph_build": {
+            "median_ms": 71.042,
+            "peak_python_allocation_kib": 9534.641
+          },
+          "json_serialization": {
+            "median_ms": 0.361,
+            "peak_python_allocation_kib": 107.473
+          },
+          "parse_validate": {
+            "median_ms": 97.074,
+            "peak_python_allocation_kib": 16572.197
+          },
+          "path_analysis": {
+            "median_ms": 22.424,
+            "peak_python_allocation_kib": 915.721
+          },
+          "report_assembly": {
+            "median_ms": 78.692,
+            "peak_python_allocation_kib": 6302.428
+          }
+        },
+        "objects": 5001,
+        "paths_returned": 10,
+        "pipeline_complete": true,
+        "pipeline_findings": 10,
+        "pipeline_paths": 10,
+        "pipeline_report_bytes": 45425,
+        "pipeline_truncated": false,
+        "process_peak_rss_kib": 71888.0,
+        "relationships": 5000,
+        "report_bytes": 45425,
+        "stop_reason": null,
+        "workload": "star; one source; up to ten requested targets"
+      },
+      "environment": {
+        "implementation": "CPython",
+        "networkx": "3.7",
+        "platform": "Linux-7.2.11-100.fc43.x86_64-x86_64-with-glibc2.42",
+        "pydantic": "2.13.5",
+        "python": "3.14.8",
+        "typer": "0.27.2"
+      },
+      "repeats": 3,
+      "rss_method": "fresh uninstrumented process high-water RSS; includes interpreter and imports",
+      "source": {
+        "code_fingerprint_sha256": "a02d7559ff2a727688baecd932c2332c21096c9cc7fe2dacda3810069683a081",
+        "git_revision": null,
+        "source_file_sha256": {
+          "benchmarks/benchmark_pipeline.py": "90717677046e13cd9a7551a8cbf4eb13e681f4923a6fb95bcc350f1d406bf924",
+          "src/lattice/analysis.py": "4413831f337a9f35e33f240e770aa41f082acc74e7ba5aae4107364189121d67",
+          "src/lattice/findings.py": "b46b9190820cb68e87661f6eae049634692f00495f2982c5a1209ee207192144",
+          "src/lattice/graph.py": "75885d5859c440298660ebf5852e7b0eab2d83f127c5cae143d88145cbd93326",
+          "src/lattice/input.py": "f1924855342d99e210cac4c2ce9bec553188e8379cadee5edc5d37009f6a429d",
+          "src/lattice/models.py": "319d04c5f933ca0f2fb6e8cd59aa0fd5016fca8d7eb058a5c782dc78710935d1",
+          "src/lattice/reporting.py": "29de5d9e209b5d5a8f88a2fd7298c2348caff57af1df41c76d8efefbf6c4f9c9"
+        }
+      },
+      "timing_method": "median perf_counter wall time; timing runs without tracemalloc"
+    },
+    {
+      "allocation_method": "peak additional Python allocations from separate tracemalloc run",
+      "dataset": {
+        "analysis_complete": true,
+        "analysis_configuration": {
+          "max_expansions": 100000,
+          "max_path_length": 32,
+          "max_paths": 10,
+          "mode": "structural"
+        },
+        "analysis_truncated": false,
+        "findings_produced": 10,
+        "graph_density": 0.00980296,
+        "input_bytes": 19821,
+        "input_sha256": "dbfc04d2fde00495b00f2ee97b0e9736d811f5c36b065823c71a4d2b0e8bf390",
+        "measurements": {
+          "end_to_end_pipeline": {
+            "median_ms": 5.72,
+            "peak_python_allocation_kib": 643.938
+          },
+          "finding_generation": {
+            "median_ms": 1.43,
+            "peak_python_allocation_kib": 231.49
+          },
+          "graph_build": {
+            "median_ms": 1.438,
+            "peak_python_allocation_kib": 203.496
+          },
+          "json_serialization": {
+            "median_ms": 0.39,
+            "peak_python_allocation_kib": 138.598
+          },
+          "parse_validate": {
+            "median_ms": 3.333,
+            "peak_python_allocation_kib": 338.112
+          },
+          "path_analysis": {
+            "median_ms": 0.522,
+            "peak_python_allocation_kib": 43.838
+          },
+          "report_assembly": {
+            "median_ms": 1.908,
+            "peak_python_allocation_kib": 231.49
+          }
+        },
+        "objects": 101,
+        "paths_returned": 10,
+        "pipeline_complete": true,
+        "pipeline_findings": 10,
+        "pipeline_paths": 10,
+        "pipeline_report_bytes": 59645,
+        "pipeline_truncated": false,
+        "process_peak_rss_kib": 47640.0,
+        "relationships": 100,
+        "report_bytes": 59645,
+        "stop_reason": null,
+        "workload": "branching; one source; up to ten requested targets"
+      },
+      "environment": {
+        "implementation": "CPython",
+        "networkx": "3.7",
+        "platform": "Linux-7.2.11-100.fc43.x86_64-x86_64-with-glibc2.42",
+        "pydantic": "2.13.5",
+        "python": "3.14.8",
+        "typer": "0.27.2"
+      },
+      "repeats": 3,
+      "rss_method": "fresh uninstrumented process high-water RSS; includes interpreter and imports",
+      "source": {
+        "code_fingerprint_sha256": "a02d7559ff2a727688baecd932c2332c21096c9cc7fe2dacda3810069683a081",
+        "git_revision": null,
+        "source_file_sha256": {
+          "benchmarks/benchmark_pipeline.py": "90717677046e13cd9a7551a8cbf4eb13e681f4923a6fb95bcc350f1d406bf924",
+          "src/lattice/analysis.py": "4413831f337a9f35e33f240e770aa41f082acc74e7ba5aae4107364189121d67",
+          "src/lattice/findings.py": "b46b9190820cb68e87661f6eae049634692f00495f2982c5a1209ee207192144",
+          "src/lattice/graph.py": "75885d5859c440298660ebf5852e7b0eab2d83f127c5cae143d88145cbd93326",
+          "src/lattice/input.py": "f1924855342d99e210cac4c2ce9bec553188e8379cadee5edc5d37009f6a429d",
+          "src/lattice/models.py": "319d04c5f933ca0f2fb6e8cd59aa0fd5016fca8d7eb058a5c782dc78710935d1",
+          "src/lattice/reporting.py": "29de5d9e209b5d5a8f88a2fd7298c2348caff57af1df41c76d8efefbf6c4f9c9"
+        }
+      },
+      "timing_method": "median perf_counter wall time; timing runs without tracemalloc"
+    },
+    {
+      "allocation_method": "peak additional Python allocations from separate tracemalloc run",
+      "dataset": {
+        "analysis_complete": true,
+        "analysis_configuration": {
+          "max_expansions": 100000,
+          "max_path_length": 32,
+          "max_paths": 10,
+          "mode": "structural"
+        },
+        "analysis_truncated": false,
+        "findings_produced": 10,
+        "graph_density": 0.000998,
+        "input_bytes": 197121,
+        "input_sha256": "1f61800ffc72d2b2e6ce1eb7aa2939e9dba68268b7f057c1e885d9f5bd169c62",
+        "measurements": {
+          "end_to_end_pipeline": {
+            "median_ms": 54.076,
+            "peak_python_allocation_kib": 4407.613
+          },
+          "finding_generation": {
+            "median_ms": 10.318,
+            "peak_python_allocation_kib": 1086.15
+          },
+          "graph_build": {
+            "median_ms": 13.291,
+            "peak_python_allocation_kib": 1976.883
+          },
+          "json_serialization": {
+            "median_ms": 0.418,
+            "peak_python_allocation_kib": 147.857
+          },
+          "parse_validate": {
+            "median_ms": 18.159,
+            "peak_python_allocation_kib": 3099.194
+          },
+          "path_analysis": {
+            "median_ms": 4.414,
+            "peak_python_allocation_kib": 186.846
+          },
+          "report_assembly": {
+            "median_ms": 14.92,
+            "peak_python_allocation_kib": 1086.15
+          }
+        },
+        "objects": 1001,
+        "paths_returned": 10,
+        "pipeline_complete": true,
+        "pipeline_findings": 10,
+        "pipeline_paths": 10,
+        "pipeline_report_bytes": 64386,
+        "pipeline_truncated": false,
+        "process_peak_rss_kib": 52160.0,
+        "relationships": 1000,
+        "report_bytes": 64386,
+        "stop_reason": null,
+        "workload": "branching; one source; up to ten requested targets"
+      },
+      "environment": {
+        "implementation": "CPython",
+        "networkx": "3.7",
+        "platform": "Linux-7.2.11-100.fc43.x86_64-x86_64-with-glibc2.42",
+        "pydantic": "2.13.5",
+        "python": "3.14.8",
+        "typer": "0.27.2"
+      },
+      "repeats": 3,
+      "rss_method": "fresh uninstrumented process high-water RSS; includes interpreter and imports",
+      "source": {
+        "code_fingerprint_sha256": "a02d7559ff2a727688baecd932c2332c21096c9cc7fe2dacda3810069683a081",
+        "git_revision": null,
+        "source_file_sha256": {
+          "benchmarks/benchmark_pipeline.py": "90717677046e13cd9a7551a8cbf4eb13e681f4923a6fb95bcc350f1d406bf924",
+          "src/lattice/analysis.py": "4413831f337a9f35e33f240e770aa41f082acc74e7ba5aae4107364189121d67",
+          "src/lattice/findings.py": "b46b9190820cb68e87661f6eae049634692f00495f2982c5a1209ee207192144",
+          "src/lattice/graph.py": "75885d5859c440298660ebf5852e7b0eab2d83f127c5cae143d88145cbd93326",
+          "src/lattice/input.py": "f1924855342d99e210cac4c2ce9bec553188e8379cadee5edc5d37009f6a429d",
+          "src/lattice/models.py": "319d04c5f933ca0f2fb6e8cd59aa0fd5016fca8d7eb058a5c782dc78710935d1",
+          "src/lattice/reporting.py": "29de5d9e209b5d5a8f88a2fd7298c2348caff57af1df41c76d8efefbf6c4f9c9"
+        }
+      },
+      "timing_method": "median perf_counter wall time; timing runs without tracemalloc"
+    },
+    {
+      "allocation_method": "peak additional Python allocations from separate tracemalloc run",
+      "dataset": {
+        "analysis_complete": true,
+        "analysis_configuration": {
+          "max_expansions": 100000,
+          "max_path_length": 32,
+          "max_paths": 10,
+          "mode": "structural"
+        },
+        "analysis_truncated": false,
+        "findings_produced": 10,
+        "graph_density": 0.00019992,
+        "input_bytes": 985121,
+        "input_sha256": "e12137ba61ad3eeff3c8404ce4b528af258f1c6bc247dbb846c3bf33ca2ea4d3",
+        "measurements": {
+          "end_to_end_pipeline": {
+            "median_ms": 285.938,
+            "peak_python_allocation_kib": 22790.844
+          },
+          "finding_generation": {
+            "median_ms": 59.611,
+            "peak_python_allocation_kib": 6302.428
+          },
+          "graph_build": {
+            "median_ms": 74.817,
+            "peak_python_allocation_kib": 9579.883
+          },
+          "json_serialization": {
+            "median_ms": 0.499,
+            "peak_python_allocation_kib": 157.115
+          },
+          "parse_validate": {
+            "median_ms": 101.395,
+            "peak_python_allocation_kib": 16586.843
+          },
+          "path_analysis": {
+            "median_ms": 24.619,
+            "peak_python_allocation_kib": 795.26
+          },
+          "report_assembly": {
+            "median_ms": 82.75,
+            "peak_python_allocation_kib": 6302.428
+          }
+        },
+        "objects": 5001,
+        "paths_returned": 10,
+        "pipeline_complete": true,
+        "pipeline_findings": 10,
+        "pipeline_paths": 10,
+        "pipeline_report_bytes": 69126,
+        "pipeline_truncated": false,
+        "process_peak_rss_kib": 71776.0,
+        "relationships": 5000,
+        "report_bytes": 69126,
+        "stop_reason": null,
+        "workload": "branching; one source; up to ten requested targets"
+      },
+      "environment": {
+        "implementation": "CPython",
+        "networkx": "3.7",
+        "platform": "Linux-7.2.11-100.fc43.x86_64-x86_64-with-glibc2.42",
+        "pydantic": "2.13.5",
+        "python": "3.14.8",
+        "typer": "0.27.2"
+      },
+      "repeats": 3,
+      "rss_method": "fresh uninstrumented process high-water RSS; includes interpreter and imports",
+      "source": {
+        "code_fingerprint_sha256": "a02d7559ff2a727688baecd932c2332c21096c9cc7fe2dacda3810069683a081",
+        "git_revision": null,
+        "source_file_sha256": {
+          "benchmarks/benchmark_pipeline.py": "90717677046e13cd9a7551a8cbf4eb13e681f4923a6fb95bcc350f1d406bf924",
+          "src/lattice/analysis.py": "4413831f337a9f35e33f240e770aa41f082acc74e7ba5aae4107364189121d67",
+          "src/lattice/findings.py": "b46b9190820cb68e87661f6eae049634692f00495f2982c5a1209ee207192144",
+          "src/lattice/graph.py": "75885d5859c440298660ebf5852e7b0eab2d83f127c5cae143d88145cbd93326",
+          "src/lattice/input.py": "f1924855342d99e210cac4c2ce9bec553188e8379cadee5edc5d37009f6a429d",
+          "src/lattice/models.py": "319d04c5f933ca0f2fb6e8cd59aa0fd5016fca8d7eb058a5c782dc78710935d1",
+          "src/lattice/reporting.py": "29de5d9e209b5d5a8f88a2fd7298c2348caff57af1df41c76d8efefbf6c4f9c9"
+        }
+      },
+      "timing_method": "median perf_counter wall time; timing runs without tracemalloc"
+    }
+  ]
+}

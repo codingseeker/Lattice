@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Coverage and local tooling artifacts
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.pyre/
+.dmypy.json

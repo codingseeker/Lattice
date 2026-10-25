@@ -1,0 +1,65 @@
+{
+  "catalog_human_review": "not performed by a separate human reviewer",
+  "catalog_version": "1.0",
+  "duplicate_records": "distinct relationship IDs are distinct evidence; duplicate IDs invalidate the case",
+  "environment": {
+    "analysis_limits": "analyzer defaults; path-limit case uses max_paths=1",
+    "catalog_sha256": "6c96229d7d463e84731234e7b1468f6a6c9fd7278ac7d31fcae3f692acb485ac",
+    "implementation": "CPython",
+    "lattice": "0.1.0",
+    "networkx": "3.7",
+    "platform": "Linux-7.2.11-100.fc43.x86_64-x86_64-with-glibc2.42",
+    "pydantic": "2.13.5",
+    "python": "3.14.8",
+    "source": {
+      "code_fingerprint_sha256": "367331b6b55eb741f5216204ff643e6c18aa1c5b5a0f0434b42564d3c9770506",
+      "git_revision": null,
+      "source_file_sha256": {
+        "benchmarks/evaluate_scenarios.py": "42ff2f769b3f0b84d15425263a057dcf7ece2afba38611fd609849d3bd13cdcf",
+        "src/lattice/analysis.py": "4413831f337a9f35e33f240e770aa41f082acc74e7ba5aae4107364189121d67",
+        "src/lattice/findings.py": "b46b9190820cb68e87661f6eae049634692f00495f2982c5a1209ee207192144",
+        "src/lattice/graph.py": "75885d5859c440298660ebf5852e7b0eab2d83f127c5cae143d88145cbd93326",
+        "src/lattice/input.py": "f1924855342d99e210cac4c2ce9bec553188e8379cadee5edc5d37009f6a429d",
+        "src/lattice/models.py": "319d04c5f933ca0f2fb6e8cd59aa0fd5016fca8d7eb058a5c782dc78710935d1",
+        "src/lattice/reporting.py": "29de5d9e209b5d5a8f88a2fd7298c2348caff57af1df41c76d8efefbf6c4f9c9"
+      }
+    },
+    "typer": "0.27.2"
+  },
+  "limitations": [
+    "Synthetic scenarios check specified cases, not representative AD exports.",
+    "Structural and membership-context metrics do not measure exploitability accuracy.",
+    "Invalid and truncated cases are not treated as complete negative path labels."
+  ],
+  "membership_context_metrics": {
+    "false_negative": 0,
+    "false_negative_examples": [],
+    "false_positive": 0,
+    "false_positive_examples": [],
+    "invalid_or_not_evaluated_cases": 6,
+    "known_complete_cases": 6,
+    "precision": 1.0,
+    "recall": 1.0,
+    "true_positive": 8,
+    "truncated_cases_excluded": 1,
+    "unit": "exact ordered relationship-ID path per scenario and target"
+  },
+  "security_transition_metrics": {
+    "reason": "schema 1.0 implements no security-relevant transition rules",
+    "status": "not_evaluable"
+  },
+  "structural_path_metrics": {
+    "false_negative": 0,
+    "false_negative_examples": [],
+    "false_positive": 0,
+    "false_positive_examples": [],
+    "invalid_or_not_evaluated_cases": 6,
+    "known_complete_cases": 6,
+    "precision": 1.0,
+    "recall": 1.0,
+    "true_positive": 9,
+    "truncated_cases_excluded": 1,
+    "unit": "exact ordered relationship-ID path per scenario and target"
+  },
+  "unknown_labels": "excluded from precision/recall; not counted as positive or negative"
+}

@@ -1,0 +1,12 @@
+{
+  "schema_version": "1.0",
+  "objects": [{"id": "SYN-USER-002", "type": "user"}],
+  "relationships": [
+    {
+      "id": "SYN-REL-002",
+      "source_id": "SYN-USER-002",
+      "target_id": "SYN-GROUP-MISSING",
+      "type": "member_of"
+    }
+  ]
+}

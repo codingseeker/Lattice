@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.0",
+  "metadata": {
+    "dataset_name": "Example Lab directory snapshot",
+    "is_synthetic": true
+  },
+  "objects": [
+    {"id": "SYN-USER-001", "type": "user", "name": "Avery Example"},
+    {"id": "SYN-GROUP-001", "type": "group", "name": "Research Readers"},
+    {"id": "SYN-DOMAIN-001", "type": "domain", "name": "example.test"}
+  ],
+  "relationships": [
+    {
+      "id": "SYN-REL-001",
+      "source_id": "SYN-USER-001",
+      "target_id": "SYN-GROUP-001",
+      "type": "member_of",
+      "provenance": {
+        "source_record_id": "SYN-ROW-17",
+        "source": "synthetic training fixture"
+      }
+    }
+  ]
+}

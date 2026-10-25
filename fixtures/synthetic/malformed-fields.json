@@ -1,0 +1,16 @@
+{
+  "schema_version": "1.0",
+  "objects": [
+    {"id": " ", "type": "user"},
+    {"id": "SYN-GROUP-002", "type": "group", "enabled": true}
+  ],
+  "relationships": [
+    {
+      "id": "SYN-REL-004",
+      "source_id": "SYN-USER-UNKNOWN",
+      "target_id": "SYN-GROUP-002",
+      "type": "member_of",
+      "provenance": {"source": 42}
+    }
+  ]
+}

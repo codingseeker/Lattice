@@ -1,0 +1,270 @@
+{
+  "catalog_version": "1.0",
+  "semantic_scope": {
+    "structural": "Any directed relationship in the supplied normalized graph can connect nodes.",
+    "membership_context": "Only member_of relationships are traversed in their recorded member-to-group direction.",
+    "security_transitions": "No security-relevant transition rules are implemented by schema 1.0. Membership context is not privilege escalation.",
+    "real_environment": "No scenario establishes current directory state or exploitability."
+  },
+  "cases": [
+    {
+      "id": "valid_structural_membership",
+      "rationale": "A validated user-to-group member_of record supports a structural path and a membership-context path, but no modeled security transition.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [{"id": "SYN-U", "type": "user"}, {"id": "SYN-G", "type": "group"}],
+        "relationships": [{"id": "SYN-R1", "source_id": "SYN-U", "target_id": "SYN-G", "type": "member_of", "provenance": {"source_record_id": "SYN-ROW1"}}]
+      },
+      "expected": {
+        "validation": "valid",
+        "warning_codes": [],
+        "structural_paths": [{"objects": ["SYN-U", "SYN-G"], "relationships": ["SYN-R1"], "provenance_sources": ["SYN-ROW1"]}],
+        "membership_context_paths": [{"objects": ["SYN-U", "SYN-G"], "relationships": ["SYN-R1"], "provenance_sources": ["SYN-ROW1"]}],
+        "security_transition_status": "not_modeled",
+        "unknowns": ["Current membership and any effective access are unverified."],
+        "evidence_references": ["SYN-R1", "SYN-ROW1"]
+      }
+    },
+    {
+      "id": "unsupported_type_rejected_at_input",
+      "rationale": "admin_to is not in schema 1.0. The input is rejected, so neither graph-path query is run and no relationship is silently normalized.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [{"id": "SYN-U", "type": "user"}, {"id": "SYN-G", "type": "group"}],
+        "relationships": [{"id": "SYN-RX", "source_id": "SYN-U", "target_id": "SYN-G", "type": "admin_to"}]
+      },
+      "expected": {
+        "validation": "invalid",
+        "error_codes": ["schema_validation"],
+        "structural_paths": null,
+        "membership_context_paths": null,
+        "security_transition_status": "not_modeled",
+        "unknowns": ["The meaning of admin_to is unsupported; no path conclusion is made."],
+        "evidence_references": []
+      }
+    },
+    {
+      "id": "unsupported_normalized_edge_policy_filter",
+      "rationale": "This policy-level fixture bypasses the schema deliberately to show that structural mode can traverse a normalized unknown edge while membership-context mode excludes it. It does not authorize that edge as a security transition.",
+      "graph": {
+        "objects": [{"id": "SYN-U", "type": "user"}, {"id": "SYN-G", "type": "group"}],
+        "relationships": [{"id": "SYN-RX", "source_id": "SYN-U", "target_id": "SYN-G", "type": "admin_to"}]
+      },
+      "expected": {
+        "validation": "policy_fixture",
+        "warning_codes": [],
+        "structural_paths": [{"objects": ["SYN-U", "SYN-G"], "relationships": ["SYN-RX"], "provenance_sources": [null]}],
+        "membership_context_paths": [],
+        "security_transition_status": "not_modeled",
+        "unknowns": ["admin_to is not an approved relationship type and has no reviewed transition rule."],
+        "evidence_references": ["SYN-RX"]
+      }
+    },
+    {
+      "id": "disconnected_objects",
+      "rationale": "Both objects validate, but no relationship connects them; a complete bounded search returns no paths and marks the target unreachable within this dataset and policy.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [{"id": "SYN-U", "type": "user"}, {"id": "SYN-G", "type": "group"}],
+        "relationships": []
+      },
+      "expected": {
+        "validation": "valid",
+        "warning_codes": [],
+        "structural_paths": [],
+        "membership_context_paths": [],
+        "security_transition_status": "not_modeled",
+        "unknowns": ["An empty export may be incomplete; no completeness metadata exists in schema 1.0."],
+        "evidence_references": []
+      }
+    },
+    {
+      "id": "alternative_paths_and_cycle",
+      "rationale": "The directed graph contains four simple source-to-target paths. The two cross-edges connect SYN-A and SYN-B in both directions; simple paths may use either edge but never revisit a node. Paths are ordered by next-node ID and then relationship ID. These record sequences do not establish transitive membership or security impact.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [{"id": "SYN-S", "type": "user"}, {"id": "SYN-A", "type": "group"}, {"id": "SYN-B", "type": "group"}, {"id": "SYN-T", "type": "group"}],
+        "relationships": [
+          {"id": "SYN-R1", "source_id": "SYN-S", "target_id": "SYN-A", "type": "member_of"},
+          {"id": "SYN-R2", "source_id": "SYN-A", "target_id": "SYN-T", "type": "member_of"},
+          {"id": "SYN-R3", "source_id": "SYN-S", "target_id": "SYN-B", "type": "member_of"},
+          {"id": "SYN-R4", "source_id": "SYN-B", "target_id": "SYN-T", "type": "member_of"},
+          {"id": "SYN-R5", "source_id": "SYN-A", "target_id": "SYN-B", "type": "member_of"},
+          {"id": "SYN-R6", "source_id": "SYN-B", "target_id": "SYN-A", "type": "member_of"}
+        ]
+      },
+      "expected": {
+        "validation": "valid",
+        "warning_codes": [],
+        "structural_paths": [
+          {"objects": ["SYN-S", "SYN-A", "SYN-B", "SYN-T"], "relationships": ["SYN-R1", "SYN-R5", "SYN-R4"], "provenance_sources": [null, null, null]},
+          {"objects": ["SYN-S", "SYN-A", "SYN-T"], "relationships": ["SYN-R1", "SYN-R2"], "provenance_sources": [null, null]},
+          {"objects": ["SYN-S", "SYN-B", "SYN-A", "SYN-T"], "relationships": ["SYN-R3", "SYN-R6", "SYN-R2"], "provenance_sources": [null, null, null]},
+          {"objects": ["SYN-S", "SYN-B", "SYN-T"], "relationships": ["SYN-R3", "SYN-R4"], "provenance_sources": [null, null]}
+        ],
+        "membership_context_paths": [
+          {"objects": ["SYN-S", "SYN-A", "SYN-B", "SYN-T"], "relationships": ["SYN-R1", "SYN-R5", "SYN-R4"], "provenance_sources": [null, null, null]},
+          {"objects": ["SYN-S", "SYN-A", "SYN-T"], "relationships": ["SYN-R1", "SYN-R2"], "provenance_sources": [null, null]},
+          {"objects": ["SYN-S", "SYN-B", "SYN-A", "SYN-T"], "relationships": ["SYN-R3", "SYN-R6", "SYN-R2"], "provenance_sources": [null, null, null]},
+          {"objects": ["SYN-S", "SYN-B", "SYN-T"], "relationships": ["SYN-R3", "SYN-R4"], "provenance_sources": [null, null]}
+        ],
+        "security_transition_status": "not_modeled",
+        "unknowns": ["None of the four membership-context paths establishes transitive membership, control, effective rights, or current state."],
+        "evidence_references": ["SYN-R1", "SYN-R2", "SYN-R3", "SYN-R4", "SYN-R5", "SYN-R6"]
+      }
+    },
+    {
+      "id": "repeated_relationship_records",
+      "rationale": "Two distinct source records describe the same endpoints and type. Validation warns but retains both records, which remain distinct evidence paths.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [{"id": "SYN-U", "type": "user"}, {"id": "SYN-G", "type": "group"}],
+        "relationships": [
+          {"id": "SYN-R1", "source_id": "SYN-U", "target_id": "SYN-G", "type": "member_of", "provenance": {"source_record_id": "SYN-ROW1"}},
+          {"id": "SYN-R2", "source_id": "SYN-U", "target_id": "SYN-G", "type": "member_of", "provenance": {"source_record_id": "SYN-ROW2"}}
+        ]
+      },
+      "expected": {
+        "validation": "valid",
+        "warning_codes": ["repeated_relationship"],
+        "structural_paths": [
+          {"objects": ["SYN-U", "SYN-G"], "relationships": ["SYN-R1"], "provenance_sources": ["SYN-ROW1"]},
+          {"objects": ["SYN-U", "SYN-G"], "relationships": ["SYN-R2"], "provenance_sources": ["SYN-ROW2"]}
+        ],
+        "membership_context_paths": [
+          {"objects": ["SYN-U", "SYN-G"], "relationships": ["SYN-R1"], "provenance_sources": ["SYN-ROW1"]},
+          {"objects": ["SYN-U", "SYN-G"], "relationships": ["SYN-R2"], "provenance_sources": ["SYN-ROW2"]}
+        ],
+        "security_transition_status": "not_modeled",
+        "unknowns": ["Repeated records may represent duplicate collection or distinct observations; schema 1.0 does not resolve that distinction."],
+        "evidence_references": ["SYN-R1", "SYN-ROW1", "SYN-R2", "SYN-ROW2"]
+      }
+    },
+    {
+      "id": "duplicate_relationship_identity",
+      "rationale": "The same relationship ID is reused for different endpoint records. The input is rejected because schema 1.0 requires relationship IDs to be unique within the dataset.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [{"id": "SYN-U", "type": "user"}, {"id": "SYN-G1", "type": "group"}, {"id": "SYN-G2", "type": "group"}],
+        "relationships": [
+          {"id": "SYN-R1", "source_id": "SYN-U", "target_id": "SYN-G1", "type": "member_of"},
+          {"id": "SYN-R1", "source_id": "SYN-U", "target_id": "SYN-G2", "type": "member_of"}
+        ]
+      },
+      "expected": {
+        "validation": "invalid",
+        "error_codes": ["duplicate_relationship_id"],
+        "structural_paths": null,
+        "membership_context_paths": null,
+        "security_transition_status": "not_modeled",
+        "unknowns": ["The conflicting records reuse a relationship ID that must be unique under schema 1.0."],
+        "evidence_references": []
+      }
+    },
+    {
+      "id": "dangling_reference",
+      "rationale": "The edge references an undeclared target. Validation rejects it rather than constructing a partial graph.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [{"id": "SYN-U", "type": "user"}],
+        "relationships": [{"id": "SYN-R1", "source_id": "SYN-U", "target_id": "SYN-MISSING", "type": "member_of"}]
+      },
+      "expected": {
+        "validation": "invalid",
+        "error_codes": ["dangling_reference"],
+        "structural_paths": null,
+        "membership_context_paths": null,
+        "security_transition_status": "not_modeled",
+        "unknowns": ["The supplied input contains no object record for the referenced target."],
+        "evidence_references": []
+      }
+    },
+    {
+      "id": "membership_without_provenance",
+      "rationale": "Provenance is optional in schema 1.0. The path remains a structural membership observation, while source attribution is explicitly unknown and no security transition is modeled.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [{"id": "SYN-U", "type": "user"}, {"id": "SYN-G", "type": "group"}],
+        "relationships": [{"id": "SYN-R1", "source_id": "SYN-U", "target_id": "SYN-G", "type": "member_of"}]
+      },
+      "expected": {
+        "validation": "valid",
+        "warning_codes": [],
+        "structural_paths": [{"objects": ["SYN-U", "SYN-G"], "relationships": ["SYN-R1"], "provenance_sources": [null]}],
+        "membership_context_paths": [{"objects": ["SYN-U", "SYN-G"], "relationships": ["SYN-R1"], "provenance_sources": [null]}],
+        "security_transition_status": "not_modeled",
+        "unknowns": ["Source record and observation time are unknown.", "Membership does not establish effective access or exploitability."],
+        "evidence_references": ["SYN-R1"]
+      }
+    },
+    {
+      "id": "malformed_json",
+      "rationale": "Malformed JSON has no validated objects or relationships and must produce a stable parser diagnostic without analysis.",
+      "text": "{\"schema_version\":",
+      "expected": {
+        "validation": "invalid",
+        "error_codes": ["malformed_json"],
+        "structural_paths": null,
+        "membership_context_paths": null,
+        "security_transition_status": "not_modeled",
+        "unknowns": ["No graph conclusions can be drawn from malformed input."],
+        "evidence_references": []
+      }
+    },
+    {
+      "id": "input_size_limit",
+      "rationale": "A generated text input one byte above the documented byte cap is rejected before JSON parsing.",
+      "generated_text": {"character": " ", "bytes": 10485761},
+      "expected": {
+        "validation": "invalid",
+        "error_codes": ["input_too_large"],
+        "structural_paths": null,
+        "membership_context_paths": null,
+        "security_transition_status": "not_modeled",
+        "unknowns": ["Input beyond the configured limit is not analyzed."],
+        "evidence_references": []
+      }
+    },
+    {
+      "id": "json_nesting_limit",
+      "rationale": "One level beyond the configured nesting limit is rejected by the preflight scanner before recursive JSON parsing.",
+      "generated_text": {"opening": "[", "closing": "]", "levels": 129},
+      "expected": {
+        "validation": "invalid",
+        "error_codes": ["json_nesting_too_deep"],
+        "structural_paths": null,
+        "membership_context_paths": null,
+        "security_transition_status": "not_modeled",
+        "unknowns": ["Input beyond the configured nesting limit is not analyzed."],
+        "evidence_references": []
+      }
+    },
+    {
+      "id": "path_result_limit",
+      "rationale": "Two parallel records exceed a one-path result cap. R1 is returned first; the analyzer then identifies the R2 path as a specific additional candidate but omits it from returned paths and reports truncation.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [{"id": "SYN-U", "type": "user"}, {"id": "SYN-G", "type": "group"}],
+        "relationships": [
+          {"id": "SYN-R1", "source_id": "SYN-U", "target_id": "SYN-G", "type": "member_of"},
+          {"id": "SYN-R2", "source_id": "SYN-U", "target_id": "SYN-G", "type": "member_of"}
+        ]
+      },
+      "analysis_limits": {"max_paths": 1},
+      "expected": {
+        "validation": "valid",
+        "warning_codes": ["repeated_relationship"],
+        "structural_paths": [{"objects": ["SYN-U", "SYN-G"], "relationships": ["SYN-R1"], "provenance_sources": [null]}],
+        "membership_context_paths": [{"objects": ["SYN-U", "SYN-G"], "relationships": ["SYN-R1"], "provenance_sources": [null]}],
+        "structural_known_omitted_candidates": [{"objects": ["SYN-U", "SYN-G"], "relationships": ["SYN-R2"], "provenance_sources": [null]}],
+        "membership_context_known_omitted_candidates": [{"objects": ["SYN-U", "SYN-G"], "relationships": ["SYN-R2"], "provenance_sources": [null]}],
+        "complete": false,
+        "stop_reason": "max_paths",
+        "security_transition_status": "not_modeled",
+        "unknowns": ["The known additional candidate using SYN-R2 was omitted because the result cap was reached."],
+        "returned_path_evidence": ["SYN-R1"],
+        "known_omitted_candidate_evidence": ["SYN-R2"]
+      }
+    }
+  ]
+}

@@ -1,0 +1,75 @@
+# Release readiness checklist
+
+Run from the repository root with the supported Python range available in the release environment.
+
+## Local checks
+
+- [ ] `python -m pytest -q`
+- [ ] `ruff check .`
+- [ ] `ruff format --check .`
+- [ ] `mypy src`
+- [ ] `python -m pip check`
+- [ ] `python benchmarks/benchmark_pipeline.py --sizes 100,1000,5000 --repeats 3`
+- [ ] Build a wheel and install it into a clean environment with runtime dependencies resolved; check `lattice --version`, `lattice validate`, and `lattice report` on the synthetic fixture.
+- [ ] Run an approved dependency advisory scan against the resolved release dependencies.
+- [ ] Review the input limits and residual risks in [hardening.md](hardening.md) and [threat-model.md](threat-model.md).
+- [ ] Inspect the wheel contents and confirm no real exported directory data, credentials, or local environment files are included.
+
+## Verification recorded for Milestone 6
+
+- Unit and CLI suite: 92 passed on Python 3.14.8.
+- Ruff lint and format checks and strict mypy completed successfully before the final documentation-only edits; rerun using the commands above after code changes.
+- `pip check` passed. A wheel build and CLI smoke checks passed earlier in the milestone; the final wheel should be rebuilt after any source changes.
+- Synthetic benchmark reference data and methodology are recorded in [hardening.md](hardening.md).
+- This section records Milestone 6 at that time only. The later Milestone 9 compatibility and advisory results are recorded below.
+
+These checks support review of a release candidate; they do not publish, tag, or certify a release.
+
+## Milestone 7 verification
+
+- Verification run on 2026-10-25 with CPython 3.14.8: 118 tests passed; Ruff lint and format checks passed; strict mypy passed for `src` (9 files); `pip check` passed; `PYTHONPATH=src python -m lattice --help` passed.
+- Exact-limit and one-over tests now cover UTF-8 input bytes, JSON nesting, object count, and relationship count. The tests exercise rejection before decoding/validation at the configured over-limit boundary and ensure the exact cap still passes the relevant stage.
+- Tests cover report schema 1.1's separate `returned_paths` and `known_omitted_candidates`, prevent omitted candidates from becoming finding evidence, and verify output-size rejection. The 32 MiB production cap was not exercised at its exact byte boundary.
+- The catalog's bounded implementation audit and objective wording corrections are recorded in [fixtures/scenarios/README.md](../fixtures/scenarios/README.md). No separate human/domain review or real-world AD validation has occurred or is claimed; neither is a closure gate for the bounded M7 scope.
+- The saved scenario metrics are historical agreement with the authored synthetic labels only; they are not independent ground truth. Security-transition metrics remain unevaluable because no such rules exist.
+- The refreshed six-workload report schema 1.1 benchmark is [milestone-7-report-1.1-performance.json](../benchmarks/results/milestone-7-report-1.1-performance.json); its environment, table, and comparability caveat are documented in [hardening.md](hardening.md). All reports were under 32 MiB; all workloads returned ten paths, zero known omitted candidates, and ten findings, without truncation. No optimization target was exceeded because none is defined.
+- Exact-at-limit and one-over tests for input bytes, nesting depth, object count, and relationship count are complete. The M7 baseline verification was performed on Python 3.14.8; the later M9 matrix passed on CPython 3.11.17, 3.12.13, 3.13.17, 3.14.8, and 3.15.1. Git status and diffs could not be verified because the workspace contains an empty `.git` directory.
+- Snapshot comparison and incremental analysis are deferred with rationale: schema 1.0 lacks snapshot completeness/time semantics, and no measured workload justifies incremental invalidation. They do not block M7 closure.
+
+## Python installation and Milestone 8/9 verification status
+
+- Official [Python release information](https://www.python.org/downloads/release/python-3151/) and the [Python source release index](https://www.python.org/getit/source/) identified 3.15.1 as the latest stable release on 2026-10-25. Machine: Fedora 43, x86_64; initial free space was 83 GiB. The shell's initial `curl` DNS check failed in the sandbox, but approved uv downloads then succeeded. Initial uv 0.11.26 lacked a 3.15.1 build entry; the user-level `uv self update` command updated uv to 0.13.5. `UV_CACHE_DIR=/tmp/lattice-uv-cache uv python install 3.15.1` installed CPython 3.15.1 at `/home/blank04/.local/share/uv/python/cpython-3.15.1-linux-x86_64-gnu/bin/python3.15`. `uv python install 3.11.17 3.13.17` later added two side-by-side test interpreters for the declared support range. No system Python link or existing virtual environment was changed; shell startup/PATH configuration was not edited.
+- CPython 3.15.1 exact-version and path checks passed. Interpreter and fresh venv smoke checks passed for `ssl` (OpenSSL 3.5.9), `venv`, `ensurepip` (pip 26.2.2), and venv-local `pip --version`. Fedora `/usr/bin/python3` still resolves to `/usr/bin/python3.14`, CPython 3.14.8, owned by the `python3-3.14.8-1.fc43.x86_64` RPM.
+- Existing virtual environments under `/home/blank04/projects` were found for Satquery (two), SCDP, FloodSight-AI, and Arsenal; none was modified. Runtime declarations found: Lattice `>=3.11`; Arsenal `>=3.11` with no declared runtime dependencies; SCDP backend had a `pyproject.toml` without `requires-python`. Other discovered projects expose requirements files but no Python-version declaration in the inspected filenames. Lattice is tested below. Arsenal is a reasonable future candidate for a separate 3.15 check, but was left untouched as an unrelated project; no compatibility claim is made for it or the other projects.
+- Lattice's unchanged declaration is `requires-python = ">=3.11"`. Dependency-resolved, isolated venvs were used for CPython 3.11.17, 3.12.13, 3.13.17, 3.14.8, and 3.15.1. Each passed all 118 tests, Ruff lint and format, strict mypy for 9 source files, `uv pip check` (25 installed packages), and CLI `--help`, `--version`, validate, analyze, and JSON report smoke checks. The first 3.12 test collection exposed two eagerly evaluated NetworkX generic annotations in tests; `from __future__ import annotations` fixed collection without changing application behavior. No Python support metadata was changed.
+- `uv build --wheel --out-dir /tmp/lattice-release-dist .` produced `lattice_ad_analysis-0.1.0-py3-none-any.whl`. It was installed with dependencies resolved into a fresh CPython 3.15.1 venv with `include-system-site-packages = false`. From `/tmp`, wheel CLI help/version/validate/analyze/report worked; JSON report schema 1.1 and one finding were inspected. Wheel has 14 entries limited to package code and distribution metadata; no fixtures or tests are included.
+- `pip-audit 2.10.1` scanned the resolved runtime/development packages in all five CPython environments using its default PyPI advisory service; each reported no known vulnerabilities. The local Lattice distribution is not published on PyPI and was skipped. This is the scan's result for those resolved packages and this run, not a guarantee against unknown or future advisories.
+- M8's membership review recommendation remains implemented and tested. The roadmap compares GraphML, BloodHound OpenGraph, and STIX 2.1. Export-only generic BloodHound OpenGraph JSON targeting CE v9.8.0 is approved in principle. The v9.8.0 raw LICENSE was retrieved from the official tag and declares Apache-2.0; the tag's exact node/edge/metadata schemas and NOTICE status could not be retrieved. The adapter remains unimplemented until those exact target and attribution/redistribution questions are resolved.
+- The threat model was reviewed against shipped parser, graph, traversal, output, and dependency boundaries. No code-level blocker was found in this review; release-owner acceptance of organizational residual risks has not occurred. M9 remains in progress because owner risk acceptance and final release review are outstanding. These results do not certify a release or establish real-world AD correctness.
+
+## Final M9 engineering review (2026-10-25)
+
+**Technical recommendation: ACCEPT WITH EXPLICIT LIMITATIONS for engineering validation only.** This recommendation is not owner risk acceptance, release approval, or an assertion of real-world Active Directory correctness.
+
+| Criterion | Current review evidence | Status |
+| --- | --- | --- |
+| Full suite on supported Python versions | `PYTHONPATH=src /tmp/lattice-m9-isolated-{311,312,313,314,315}/bin/python -m pytest -q`: 118 passed on each of CPython 3.11.17, 3.12.13, 3.13.17, 3.14.8, and 3.15.1. | Passed |
+| Ruff lint and format; strict mypy | On each of the five isolated environments: `ruff check .`, `ruff format --check .`, and `mypy src` passed; mypy reported 9 source files. | Passed |
+| Dependency consistency | `uv pip check` passed on all five matrix environments (25 packages each). `python -m pip check` itself is unavailable because these uv environments do not install pip. | Passed via uv |
+| CLI and report behavior | On all five versions, `lattice --help`, `--version`, `validate`, `analyze`, and JSON `report` passed against `fixtures/synthetic/valid.json`; report schema 1.1 and returned paths were parsed. | Passed |
+| Benchmark check | `python benchmarks/benchmark_pipeline.py --sizes 100,1000,5000 --repeats 3` passed on CPython 3.15.1: six deterministic workloads, all complete and untruncated. Largest star workload: 244.047 ms end-to-end median, 78,228 KiB RSS; largest branching workload: 304.375 ms, 78,084 KiB RSS. Reports were 53,921 and 94,272 bytes respectively. These are synthetic local measurements, not comparative results; raw output was kept in `/tmp/lattice-m9-review-benchmark.json`, outside the repository. | Passed; limited scope |
+| Wheel build / clean dependency-resolved install | Isolated `uv build` failed because DNS could not resolve PyPI for `setuptools>=77`. A non-isolated build succeeded using the machine's existing setuptools 78.1.1. Installing that wheel into a fresh venv then failed because DNS could not resolve NetworkX. A prior clean CPython 3.15.1 wheel install and smoke test is recorded above, but the current review could not reproduce it. | Not reproduced; network-blocked |
+| Advisory scan | Prior `pip-audit 2.10.1` scan across the five resolved environments reported no known vulnerabilities using the default PyPI advisory source; the unpublished local Lattice distribution was skipped. | Prior result; not rerun |
+| Export compatibility | Official current OpenGraph documentation was reviewed, and the raw v9.8.0 LICENSE was verified as Apache-2.0. The exact v9.8.0 node/edge/metadata schemas and NOTICE status could not be retrieved. No adapter or schema-validation claim is made. | Blocked for M8 |
+| Risk acceptance and repository reproducibility | The release-risk recommendation below remains subject to authorized owner acceptance. `.git` is empty, so repository diff/history and artifact revision verification are unavailable. | Pending / unavailable |
+
+The current benchmark command and six-workload results do not establish real-world AD accuracy, comparative performance, or security-transition correctness. Security transitions remain unmodeled, graph relationships do not establish effective access or exploitability, and synthetic scenarios are not independent real-AD ground truth. No external independent review occurred. A previous clean wheel installation is historical evidence only; repeat the isolated build and dependency-resolved install when package index access is available.
+
+### Release-risk decision record
+
+- **Decision:** `ACCEPT WITH EXPLICIT LIMITATIONS` as an engineering recommendation only; do not treat as a release decision.
+- **Scope:** Local validation of the current Lattice implementation and documented synthetic workloads. No claim about correctness on real Active Directory environments.
+- **Rationale:** Five-version tests, quality checks, dependency consistency, CLI smoke checks, and the bounded synthetic benchmark passed. Existing parser, graph, traversal, reporting, and resource limits are documented and tested. No code change was made in this review.
+- **Residual risks:** False path interpretation; unmodeled security transitions; stale or incomplete input; unsupported relationship semantics; uncalibrated qualitative confidence labels; synthetic-only validation; no controlled BloodHound comparison; unavailable current isolated build/install due DNS; unavailable exact OpenGraph v9.8.0 schemas and NOTICE; empty Git metadata; and no independent external review.
+- **Owner-only acceptance:** Pending. No human owner was impersonated and no owner approval is claimed. M9 remains **in progress** until the authorized owner records risk acceptance and isolated build/install verification can be reproduced. M8 remains **blocked** until exact schema and applicable licensing/attribution obligations are verified.
+- **Date:** 2026-10-25.

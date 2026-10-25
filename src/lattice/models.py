@@ -1,0 +1,119 @@
+"""Strict Pydantic models for Lattice's versioned input contract."""
+
+from enum import StrEnum
+from typing import Annotated, Literal
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
+
+MAX_OBJECTS = 100_000
+MAX_RELATIONSHIPS = 100_000
+MAX_METADATA_ENTRIES = 64
+MAX_METADATA_KEY_LENGTH = 128
+MAX_METADATA_STRING_LENGTH = 2_048
+MAX_OBJECT_NAME_LENGTH = 1_024
+MAX_PROVENANCE_SOURCE_LENGTH = 2_048
+
+
+def _validate_identifier_whitespace(value: str) -> str:
+    if value != value.strip():
+        raise ValueError("identifier must not have leading or trailing whitespace")
+    _validate_unicode_scalar_text(value)
+    return value
+
+
+def _validate_unicode_scalar_text(value: str) -> str:
+    if any(0xD800 <= ord(character) <= 0xDFFF for character in value):
+        raise ValueError("text must contain valid Unicode scalar values")
+    return value
+
+
+Identifier = Annotated[
+    str,
+    AfterValidator(_validate_identifier_whitespace),
+    StringConstraints(
+        strict=True,
+        strip_whitespace=False,
+        min_length=1,
+        max_length=256,
+        pattern=r"^[^\x00-\x1f\x7f]+$",
+    ),
+]
+
+
+class ObjectType(StrEnum):
+    """Initial object categories represented by the input contract."""
+
+    USER = "user"
+    GROUP = "group"
+    COMPUTER = "computer"
+    DOMAIN = "domain"
+
+
+class RelationshipType(StrEnum):
+    """Initial supported relationship records."""
+
+    MEMBER_OF = "member_of"
+
+
+MetadataKey = Annotated[
+    str,
+    AfterValidator(_validate_unicode_scalar_text),
+    StringConstraints(strict=True, min_length=1, max_length=MAX_METADATA_KEY_LENGTH),
+]
+MetadataText = Annotated[
+    str,
+    AfterValidator(_validate_unicode_scalar_text),
+    StringConstraints(strict=True, max_length=MAX_METADATA_STRING_LENGTH),
+]
+MetadataNumber = Annotated[float, Field(strict=True, allow_inf_nan=False)]
+MetadataValue = MetadataText | int | MetadataNumber | bool | None
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(
+        strict=True,
+        extra="forbid",
+        revalidate_instances="always",
+    )
+
+
+class DirectoryObject(StrictModel):
+    id: Identifier
+    type: ObjectType = Field(strict=False)
+    name: (
+        Annotated[
+            str,
+            AfterValidator(_validate_unicode_scalar_text),
+            StringConstraints(strict=True, max_length=MAX_OBJECT_NAME_LENGTH),
+        ]
+        | None
+    ) = None
+
+
+class Provenance(StrictModel):
+    source_record_id: Identifier | None = None
+    source: (
+        Annotated[
+            str,
+            AfterValidator(_validate_unicode_scalar_text),
+            StringConstraints(strict=True, max_length=MAX_PROVENANCE_SOURCE_LENGTH),
+        ]
+        | None
+    ) = None
+
+
+class Relationship(StrictModel):
+    id: Identifier
+    source_id: Identifier
+    target_id: Identifier
+    type: RelationshipType = Field(strict=False)
+    provenance: Provenance | None = None
+
+
+class DirectoryDataset(StrictModel):
+    schema_version: Literal["1.0"]
+    metadata: dict[MetadataKey, MetadataValue] = Field(
+        default_factory=dict, max_length=MAX_METADATA_ENTRIES
+    )
+    objects: list[DirectoryObject] = Field(max_length=MAX_OBJECTS)
+    relationships: list[Relationship] = Field(max_length=MAX_RELATIONSHIPS)
