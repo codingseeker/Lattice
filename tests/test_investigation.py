@@ -194,6 +194,60 @@ def test_investigate_cli_produces_versioned_deterministic_report(tmp_path) -> No
     assert invalid.exit_code == 2
 
 
+def _warning_input(tmp_path):
+    value = {
+        "schema_version": "1.0",
+        "objects": [
+            {"id": "S", "type": "user"},
+            {"id": "T", "type": "group"},
+        ],
+        "relationships": [
+            {"id": "R1", "source_id": "S", "target_id": "T", "type": "member_of"},
+            {"id": "R2", "source_id": "S", "target_id": "T", "type": "member_of"},
+        ],
+    }
+    input_path = tmp_path / "warnings.json"
+    input_path.write_text(json.dumps(value), encoding="utf-8")
+    return input_path
+
+
+def test_investigate_warnings_do_not_corrupt_json_stdout(tmp_path) -> None:
+    runner = CliRunner()
+    input_path = _warning_input(tmp_path)
+    args = ["investigate", str(input_path), "--source", "S", "--target", "T"]
+
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["investigation_schema_version"] == "1.0"
+    assert "WARNING" not in result.stdout
+    assert "WARNING [repeated_relationship]" in result.stderr
+
+    destination = tmp_path / "investigation.json"
+    written = runner.invoke(app, [*args, "--output", str(destination)])
+
+    assert written.exit_code == 0, written.output
+    assert "WARNING" not in written.stdout
+    assert written.stdout.startswith("Wrote investigation report")
+    assert "WARNING [repeated_relationship]" in written.stderr
+    payload = json.loads(destination.read_text(encoding="utf-8"))
+    assert payload["investigation_schema_version"] == "1.0"
+
+
+def test_investigate_invalid_input_writes_no_json_stdout(tmp_path) -> None:
+    input_path = tmp_path / "malformed.json"
+    input_path.write_text("{", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app, ["investigate", str(input_path), "--source", "S", "--target", "T"]
+    )
+
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "ERROR [malformed_json]" in result.stderr
+
+
 def test_investigation_output_limit_is_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
     import lattice.investigation as investigation_module
 

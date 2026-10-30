@@ -132,6 +132,23 @@ def _environment() -> dict[str, str]:
     }
 
 
+def _git_revision() -> str | None:
+    """Read the current Git revision; None when Git metadata is unavailable."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    revision = result.stdout.strip()
+    return revision or None
+
+
 def _source_fingerprint() -> dict[str, object]:
     files = [
         ROOT / "src/lattice/analysis.py",
@@ -150,7 +167,7 @@ def _source_fingerprint() -> dict[str, object]:
         json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     return {
-        "git_revision": None,
+        "git_revision": _git_revision(),
         "source_file_sha256": hashes,
         "code_fingerprint_sha256": fingerprint,
     }

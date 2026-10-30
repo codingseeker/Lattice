@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -199,6 +200,33 @@ def test_incompatible_schema_source_or_scope_fails_clearly() -> None:
             _dataset(metadata={**_meta("S1"), "lattice_snapshot_time": "2026-02-01T00:00:00Z"}),
             _dataset(metadata={**_meta("S2"), "lattice_snapshot_time": "2026-01-01T00:00:00Z"}),
         )
+
+
+def test_timestamp_ordering_uses_absolute_instants_not_clock_text() -> None:
+    objects = [
+        {"id": "U", "type": "user", "name": "User"},
+        {"id": "G", "type": "group", "name": "Group"},
+    ]
+    relationships = [{"id": "R1", "source_id": "U", "target_id": "G", "type": "member_of"}]
+    before = _dataset(
+        objects=objects,
+        relationships=relationships,
+        metadata={**_meta("S1"), "lattice_snapshot_time": "2026-01-01T00:00:00+02:00"},
+    )
+    same_instant = _dataset(
+        objects=objects,
+        relationships=relationships,
+        metadata={**_meta("S2"), "lattice_snapshot_time": "2025-12-31T22:00:00Z"},
+    )
+    assert _compare(before, same_instant)["compatibility"]["status"] == "compatible"
+
+    earlier_instant = _dataset(
+        objects=objects,
+        relationships=relationships,
+        metadata={**_meta("S2"), "lattice_snapshot_time": "2025-12-31T21:59:59Z"},
+    )
+    with pytest.raises(SnapshotComparisonError, match="precedes"):
+        _compare(before, earlier_instant)
 
 
 def test_missing_snapshot_identity_and_provenance_are_explicit_uncertainty() -> None:
@@ -408,3 +436,53 @@ def test_compare_cli_accepts_existing_input_and_rejects_malformed_input(tmp_path
         ],
     )
     assert invalid.exit_code == 2
+
+
+def test_compare_warnings_do_not_corrupt_json_stdout(tmp_path) -> None:
+    value = {
+        "schema_version": "1.0",
+        "objects": [
+            {"id": "S", "type": "user"},
+            {"id": "T", "type": "group"},
+        ],
+        "relationships": [
+            {"id": "R1", "source_id": "S", "target_id": "T", "type": "member_of"},
+            {"id": "R2", "source_id": "S", "target_id": "T", "type": "member_of"},
+        ],
+    }
+    input_path = tmp_path / "warnings.json"
+    input_path.write_text(json.dumps(value), encoding="utf-8")
+
+    result = CliRunner().invoke(
+        app,
+        ["compare", str(input_path), str(input_path), "--source", "S", "--target", "T"],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["comparison_schema_version"] == "1.0"
+    assert "WARNING [before:repeated_relationship]" not in result.stdout
+    assert "WARNING [before:repeated_relationship]" in result.stderr
+    assert "WARNING [after:repeated_relationship]" in result.stderr
+
+
+def test_compare_accepts_one_stdin_input() -> None:
+    fixture = Path(__file__).parents[1] / "fixtures/synthetic/valid.json"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "compare",
+            "-",
+            str(fixture),
+            "--source",
+            "SYN-USER-001",
+            "--target",
+            "SYN-GROUP-001",
+        ],
+        input=fixture.read_bytes(),
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["comparison_schema_version"] == "1.0"

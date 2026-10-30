@@ -50,27 +50,27 @@ Parser, graph, path, diagnostic, and output bounds; malformed-input tests; stdli
 
 The report-size/schema check is bounded to the report 1.1 contract and existing 32 MiB guard; it does not require exhaustive downstream-consumer compatibility testing. See [architecture.md](architecture.md), [relationship-semantics.md](relationship-semantics.md), [hardening.md](hardening.md), and [release-checklist.md](release-checklist.md) for implementation and verification details.
 
-### Milestone 8 — Remediation Intelligence and Interoperability (blocked at target verification)
+### Milestone 8 — Remediation Intelligence and Interoperability (complete with documented, unverified live-ingest boundary)
 
 Milestone 7 is closed with documented limitations. Current M8 evidence:
 
 | Deliverable | Status | Evidence / remaining work |
 | --- | --- | --- |
 | Evidence-grounded membership remediation review | **Complete for current schema scope** | Existing tested finding recommendation identifies represented membership evidence, explains its conditional relevance, requests current-state and entitlement checks, and discloses operational risks. It does not rank actionable remediations beyond `context_required`, infer effective access, or prove a change removes a path. No additional rules are justified by schema 1.0. |
-| Select and review one interoperability format/version | **Approved in principle; exact target verification blocked** | The owner has approved the export-only generic BloodHound OpenGraph proposal for CE v9.8.0 in principle. Official current OpenGraph documentation and the tagged v9.8.0 Apache-2.0 license were reviewed on 2026-10-25. The exact v9.8.0 node/edge/metadata schemas and any NOTICE file could not be retrieved from authoritative versioned sources in this review. No current documentation or moving branch schema is substituted for the pinned contract. |
-| Isolated adapter, representative fixtures, fidelity and limitation tests/docs | **Blocked pending exact schema and notice verification** | No adapter is implemented. The current schema defines a generic graph payload and current docs describe IDs, directed start/end endpoints, kinds, and primitive properties; this does not establish exact CE v9.8.0 validation behavior. After the exact schema and applicable notice terms are reviewed, preserve IDs, direction, and provenance where permitted; represent relationship IDs explicitly; reject unsupported/lossy data rather than silently rewriting it. |
+| Select and review one interoperability format/version | **Complete (2026-10-26)** | Target confirmed as export-only generic BloodHound OpenGraph for CE v9.8.0. Exact tag-pinned verification on 2026-10-26: tag `v9.8.0` (commit `1759e1638435595def27eb3ff3c5a6fc32832ddc`) exists; release published 2026-10-07; root license is Apache-2.0 with **no NOTICE file**; the upload-time node/edge/metadata JSON schemas (`cmd/api/src/services/upload/jsonschema/{node,edge,metadata}.json`), ingest structs, and graphify ingest code were reviewed at the tag. A plain `.json`/`.zip` payload is accepted through the normal file-ingest path; extension registration is only needed for structured-graph features and is not used. Details and per-claim sources are in [interoperability.md](interoperability.md). |
+| Isolated adapter, representative fixtures, fidelity and limitation tests/docs | **Complete with documented, unverified boundaries** | `lattice.interop` implements the export-only adapter with the CLI command `lattice export`. Nodes map object IDs/types/names; `member_of` records map to `Lattice_MemberOf` edges with `match_by: "id"` endpoints, `lattice_relationship_id`, and deterministic `lattice_provenance_json` properties. Output construction is validated against the pinned node/edge contract, is deterministic (sorted, canonical JSON), uses the 32 MiB cap and atomic non-overwriting writes, and refuses lossy input (colon node IDs are refused, never rewritten; dataset metadata is not exported). 16 dedicated tests cover mapping, determinism, parallel records, missing provenance, empty names, colon rejection, and CLI behavior; [interoperability.md](interoperability.md) records the mapping, boundaries, and licensing position. **Live CE ingest behavior remains UNVERIFIED** because no running CE instance exists in the release environment; the adapter makes no ingest-compatibility claim until empirical validation occurs. |
 
 #### Interoperability candidate review and recommendation
 
 | Candidate | Interchange fit | Fidelity / semantics | Licensing and implementation notes | Assessment |
 | --- | --- | --- | --- | --- |
 | GraphML (general graph exchange) | The [GraphML specification](https://graphml.graphdrawing.org/specification.html) supports directed edges, IDs, and application data attributes; [NetworkX read/write APIs](https://networkx.org/documentation/stable/reference/readwrite/graphml.html) are already available through the existing dependency. | Can preserve node and edge identities, direction, parallel edges, type, and flattened provenance as attributes. It carries no AD or BloodHound semantics. NetworkX documents limits and an XML-parser trust caveat; an importer would need a deliberate untrusted-XML policy. | GraphML's [official site](https://graphml.sn.ethz.ch/) says it is free for commercial and scientific software and publishes the material under CC BY 3.0. No new dependency is needed. | Good generic graph export/import option, but it does not meet the current BloodHound-compatible target by itself. |
-| BloodHound OpenGraph generic JSON, approved target CE v9.8.0 | Directly serves the stated BloodHound interoperability goal. Official [Graph Data](https://bloodhound.specterops.io/opengraph/developer/graph-data) documentation describes `graph.nodes` / `graph.edges`, JSON payloads, and CE OpenGraph support from v8.0.0+ with PostgreSQL. | [Nodes](https://bloodhound.specterops.io/opengraph/developer/nodes) use `id` and `kinds`; directed [edges](https://bloodhound.specterops.io/opengraph/developer/edges) use `start`, `end`, and `kind`. Edge IDs are not a core edge field, so Lattice relationship IDs and provenance need explicit scalar properties. Current docs state custom kinds must be safe identifiers and node IDs containing `:` are not fully supported. These details are provisional for v9.8.0 until the exact tagged schemas are inspected. OpenGraph kinds must remain labels for supplied records, never Lattice security-transition claims. | The exact [CE v9.8.0 LICENSE](https://raw.githubusercontent.com/SpecterOps/BloodHound/v9.8.0/LICENSE) was retrieved and declares Apache-2.0. No upstream schema or code was copied. If any upstream material is later copied or redistributed, review and satisfy its license/NOTICE/attribution and modification-notice conditions; Apache-2.0 does not grant trademark rights. The exact tagged node/edge/metadata schema files and whether a NOTICE exists remain unverified. | **Approved in principle; implementation blocked pending exact target verification.** This remains the smallest direct BloodHound use case. |
+| BloodHound OpenGraph generic JSON, approved target CE v9.8.0 | Directly serves the stated BloodHound interoperability goal. Official [Graph Data](https://bloodhound.specterops.io/opengraph/developer/graph-data) documentation describes `graph.nodes` / `graph.edges`, JSON payloads, and CE OpenGraph support from v8.0.0+ with PostgreSQL. | [Nodes](https://bloodhound.specterops.io/opengraph/developer/nodes) use `id` and `kinds`; directed [edges](https://bloodhound.specterops.io/opengraph/developer/edges) use `start`, `end`, and `kind`. Edge IDs are not a core edge field, so Lattice relationship IDs and provenance need explicit scalar properties. Current docs state custom kinds must be safe identifiers and node IDs containing `:` are not fully supported. These details were verified against the exact tagged v9.8.0 schemas on 2026-10-26 (see [interoperability.md](interoperability.md)). OpenGraph kinds must remain labels for supplied records, never Lattice security-transition claims. | The exact [CE v9.8.0 LICENSE](https://raw.githubusercontent.com/SpecterOps/BloodHound/v9.8.0/LICENSE) was retrieved and declares Apache-2.0; tag inspection confirmed **no NOTICE file** exists. No upstream schema or code was copied. If any upstream material is later copied or redistributed, review and satisfy its license/attribution and modification-notice conditions; Apache-2.0 does not grant trademark rights. | **Approved and implemented (2026-10-26):** exact target verification completed at tag `v9.8.0` (commit `1759e1638435595def27eb3ff3c5a6fc32832ddc`) and the export-only adapter is implemented and tested. This remains the smallest direct BloodHound use case. |
 | STIX 2.1 | A CTI exchange language, not a directory relationship export contract. | Its STIX domain/cyber-observable objects and typed threat-intelligence relationships do not map one-to-one to Lattice schema 1.0 directory objects and membership evidence without invented CTI semantics. | The [OASIS STIX 2.1 Standard](https://docs.oasis-open.org/cti/stix/v2.1/stix-v2.1.html) states it is provided under OASIS Non-Assertion IPR mode; implementation/content reuse still requires the applicable OASIS terms review. A STIX dependency would not add a current user capability. | No concrete threat-intelligence exchange requirement exists; do not select for M8. |
 
-**Recommendation:** if the owner confirms the use case, implement only a local JSON export to the generic BloodHound OpenGraph payload for CE v9.8.0. Proposed mapping: input object ID → OpenGraph node `id`; object type → namespaced `Lattice_User` / `Lattice_Group` / `Lattice_Computer` / `Lattice_Domain` kind; relationship source/target → edge `start`/`end` with `match_by: "id"`; relationship type → `Lattice_MemberOf`; relationship ID → a `lattice_relationship_id` property; provenance → deterministic JSON text in a `lattice_provenance_json` property. Name can be a node property. Do not register an extension schema, import from BloodHound, infer privilege, or make paths traversable under security semantics in this first adapter. Reject IDs unsupported by the target rather than changing them. Validate duplicate behavior and target ingest against the pinned release before describing compatibility.
+**Recommendation:** implement only a local JSON export to the generic BloodHound OpenGraph payload for CE v9.8.0. Proposed mapping: input object ID → OpenGraph node `id`; object type → namespaced `Lattice_User` / `Lattice_Group` / `Lattice_Computer` / `Lattice_Domain` kind; relationship source/target → edge `start`/`end` with `match_by: "id"`; relationship type → `Lattice_MemberOf`; relationship ID → a `lattice_relationship_id` property; provenance → deterministic JSON text in a `lattice_provenance_json` property. Name can be a node property. Do not register an extension schema, import from BloodHound, infer privilege, or make paths traversable under security semantics in this first adapter. Reject IDs unsupported by the target rather than changing them. Validate duplicate behavior and target ingest against the pinned release before describing compatibility.
 
-The next concrete action is to retrieve and review the exact v9.8.0 node, edge, and metadata schemas and determine whether that tag includes a NOTICE file. The user approved the export-only target in principle, but the implementation gate remains closed until exact schema constraints and any applicable attribution/redistribution obligations are verified. The tagged license text is Apache-2.0; no upstream schema or code was copied. M8 remains blocked.
+**Status (2026-10-26):** the recommendation was confirmed with the owner and implemented as proposed. The exact v9.8.0 node, edge, and metadata schemas were retrieved and reviewed at the tag (commit `1759e1638435595def27eb3ff3c5a6fc32832ddc`); the tag contains no NOTICE file, and the tagged license text is Apache-2.0 with no upstream schema or code copied. The implementation gate is therefore closed and `lattice export` ships (see the deliverable table above and [interoperability.md](interoperability.md)). The one remaining open item, independent of the gate, is empirical live-CE ingest validation, which stays UNVERIFIED until a running CE instance is available.
 
 ### Milestone 9 — Investigation Experience, Security Hardening, and Release (in progress)
 
@@ -92,7 +92,7 @@ No release is certified by these partial checks.
 
 The normal isolated wheel build and dependency-resolved fresh install could not be repeated in this review because DNS resolution for PyPI failed. A wheel did build with `uv build --no-build-isolation` using the machine's existing setuptools 78.1.1, but dependency installation into a new venv then failed to resolve NetworkX offline. A prior clean CPython 3.15.1 wheel installation and CLI check is recorded above; it is historical evidence, not a successful rerun in this review. `python -m pip check` is unavailable in the matrix venvs because they do not contain pip; `uv pip check` passed in all five and in the prior clean wheel environment. A dependency advisory scan previously reported no known vulnerabilities from pip-audit 2.10.1 using its default PyPI advisory service; it skipped the unpublished local package.
 
-Residual risks and closure conditions: (1) the exact OpenGraph v9.8.0 schemas and NOTICE status remain unverified, so M8's adapter is not implemented; (2) release-owner risk acceptance remains pending; (3) the exact isolated build/install could not be reproduced under current network conditions; and (4) empty Git metadata prevents diff/history verification. Synthetic scenarios do not establish real-AD correctness; security transitions remain unmodeled; graph relationships do not prove effective access or exploitability; benchmarks are not a controlled comparison; and no external review occurred. Keep M9 open until the exact current release checks are reproducible and the authorized owner records acceptance of residual risks.
+Residual risks and closure conditions: (1) the exact OpenGraph v9.8.0 schemas and NOTICE status were unverified at the time of this review, so M8's adapter was not then implemented (resolved on 2026-10-26: the gate passed and the adapter is implemented; live CE ingest remains unverified); (2) release-owner risk acceptance remains pending; (3) the exact isolated build/install could not be reproduced under current network conditions; and (4) empty Git metadata prevents diff/history verification. Synthetic scenarios do not establish real-AD correctness; security transitions remain unmodeled; graph relationships do not prove effective access or exploitability; benchmarks are not a controlled comparison; and no external review occurred. Keep M9 open until the exact current release checks are reproducible and the authorized owner records acceptance of residual risks.
 
 ### Milestone 10 — Temporal Analysis & Snapshot Comparison (complete with documented limits)
 
@@ -119,6 +119,83 @@ Residual risks and closure conditions: (1) the exact OpenGraph v9.8.0 schemas an
 | 5. CLI, deterministic report, tests, and documentation. | **Complete** | `lattice investigate` emits schema 1.0 with embedded report 1.1 and uses the existing output cap. [investigation.md](investigation.md) documents the behavior. The full source suite passed 142 tests on CPython 3.11.17 through 3.15.1; CLI and report-schema smoke tests passed on the dependency-resolved wheel. |
 
 M10 and M11 are complete for their documented input and analysis scope. Final packaging evidence: `uv build --no-build-isolation --wheel` succeeded using the available local setuptools 78.1.1; the resulting wheel installed with dependency resolution offline in the existing clean CPython 3.15.1 environment. `uv pip check`, CLI help/version, validate, analyze, report schema 1.1, compare schema 1.0, and investigate schema 1.0 (embedding report schema 1.1) passed. The wheel contains package code and distribution metadata only. No new dependency was added. This is engineering validation, not release approval or real-world domain validation. M10/M11 add neither security-transition semantics nor automatic remediation.
+
+## Post-M11 security and capability assessment (2026-10-29)
+
+This section separates evaluated future work from implemented behavior. No
+provenance-schema, portable-archive, PWA, or enrichment feature was added in
+this pass.
+
+### Evidence provenance
+
+The current schema already preserves `provenance.source_record_id`,
+`provenance.source`, exact relationship IDs, endpoint IDs, analysis mode,
+returned paths, assumptions, and a canonical input SHA-256 fingerprint. The
+`investigate` output embeds report schema 1.1 and retains that evidence. This is
+enough to distinguish supplied records from modeled paths for the current
+single-file workflow.
+
+It does **not** support acquisition timestamps, SHA-256 hashes of evidence
+files, analyst observations, separate interpretation/confidence fields, related
+resources, or verification history. Adding those fields directly to schema 1.0
+would change the strict input contract and would be ambiguous without an
+evidence-file ingestion model. Recommendation: if this is pursued, define an
+additive schema 1.1 or a separate versioned evidence manifest with explicit
+optional fields, validation, migration tests, and a clear observed-fact versus
+analyst-conclusion separation. Do not silently reinterpret existing provenance
+fields.
+
+### Portable investigation exports
+
+`lattice investigate` already emits deterministic, versioned JSON containing
+the embedded report, findings, evidence paths, provenance, uncertainty, and
+bounded hypothetical review actions. This is the smallest portable export that
+fits the current architecture; it is local and exports exactly the supplied
+dataset. A Markdown renderer would be a presentation change, not a new security
+boundary.
+
+An archive containing evidence files is **not** justified yet: the input model
+has no evidence-file references, and adding ZIP handling would require filename
+and path-traversal validation, size limits, manifest validation, hash
+verification, and a rule that imported content is never executed or rendered as
+HTML. Recommendation: defer an archive until evidence-file ingestion exists.
+If implemented, use a versioned manifest, include only authorized resources,
+hash every included file, reject absolute/`..` paths and duplicate entries, cap
+archive and expansion sizes, and keep import read-only.
+
+### Offline-first / PWA
+
+There is no React frontend, web server, or browser application in this
+repository, so PWA installation, service-worker caching, logout cleanup,
+shared-device persistence, and conflict resolution are not applicable. If a UI
+is added, cache only static application assets by default, never authenticated
+research data, and document explicit local-storage, logout, and conflict
+semantics.
+
+### IOC enrichment
+
+The application is offline and makes no network requests. An enrichment
+interface for IP addresses, domains, and file hashes would be a new trust
+boundary and data-sharing decision. If added, it must be optional, explicit
+about what is sent to which source, attributable and timestamped, usable
+without paid API keys, and non-essential to core analysis. Do not add
+autonomous scanning, exploitation, or unrestricted command execution.
+
+### Recommended next steps, ranked
+
+1. Run the new CI workflow on the repository host and fix any environment-only
+   failures; keep the Python 3.11–3.14 matrix and read-only permissions.
+2. Add a reviewed dependency lock/constraints file and release SBOM/signing;
+   keep `pip-audit` as a detection control.
+3. Add an optional evidence manifest (versioned, additive) only when a concrete
+   analyst workflow needs file-level hashes or acquisition timestamps.
+4. Add a Markdown investigation renderer if analysts need human-readable
+   portability; reuse the existing investigation report rather than creating a
+   second evidence model.
+5. Consider an archive export only after evidence-file references and
+   authorization filtering exist.
+6. Revisit PWA and IOC enrichment only with a frontend or an explicit,
+   reviewed data-sharing requirement.
 
 ## Traceability to prior roadmap numbering
 

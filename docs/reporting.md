@@ -47,7 +47,25 @@ lattice report INPUT --source ID --target ID [--target ID ...]
   [--format terminal|json] [--output PATH] [--force]
 ```
 
-Without `--output`, the chosen report format is written to standard output. An output path is created atomically and is not replaced if it already exists. `--force` is explicit replacement intent. A write failure returns an error; temporary files are cleaned up.
+Without `--output`, the chosen report format is written to standard output. With `--output`, content is written to an owner-only (`0600`) file inside a private staging directory created with mode `0700` in the destination directory. On Linux and other POSIX systems with the required primitives, the parent and staging directories are opened and creation, linking, and replacement are performed relative to those directory descriptors. The staging directory is opened without following symlinks and is verified from its descriptor to be owned by the effective UID with no group or other permission bits. The report is flushed and synced before publication.
+
+Publication differs by intent:
+
+- Without `--force`, a descriptor-relative hard link publishes the file. If any concurrent writer has already created the destination, the link fails and the existing entry is never replaced.
+- With `--force`, a descriptor-relative rename may replace a regular-file or symlink destination that already existed when the writer inspected it, after the trust gate is re-checked against the entry present at publication. If the destination was absent at that initial inspection, `--force` still creates it only through descriptor-relative hard-link publication; if any entry appears before publication, the link fails and that entry is neither replaced nor deleted. A symlink is replaced as a link; its target is not written through. Replacing one hard-link directory entry does not alter other links to the original inode.
+
+Replacement of an existing destination is additionally gated on the destination directory being trusted for replacement:
+
+- A directory that is not writable by group or other is trusted, after ownership and filesystem checks.
+- A sticky directory is trusted only when it is owned by root and used by a non-root process, and only when the existing destination is owned by the effective UID. This is the ordinary `/tmp` case: an account can replace its own report entry but not another account's entry. A sticky directory owned by another non-root UID is refused because that owner can remove any entry regardless of the sticky bit.
+- A sticky directory owned by the process UID is refused because that owner can remove any entry regardless of the sticky bit.
+- Replacement is refused in other group- or other-writable directories, and for root in any group- or other-writable directory.
+
+If replacement is refused, Lattice reports that the output directory is writable by another user or group and recommends a dedicated output directory that only the account can modify. Creating a new file remains possible without `--force` through hard-link publication; the gate applies only when an existing destination would be replaced. A destination absent at initial inspection is never replaced, even with `--force`; it is created by hard link, so a concurrent creator wins. The writer still refuses to replace directories, devices, FIFOs, sockets, and other non-regular destinations, including with `--force`.
+
+The final rename is not an atomic type-conditional operation: `rename()` replaces whatever eligible directory entry is present. The safety argument is that descriptor-relative operations pin the directory, that a destination absent at initial inspection is only ever created by hard link, and that replacement of an initially existing entry is permitted only where the documented trust predicate considers racing principals out of scope and the final entry passes the same gate. A descriptor-relative destination recheck narrows the window but does not make the sequence race-free. The trust predicate uses POSIX mode bits and ownership; it cannot fully represent ACLs, NFSv4 ACLs, or every network-filesystem authorization model, and ownership or ACL changes during the write remain outside Lattice's control. Filesystems must support the required directory-descriptor operations and hard links; the non-overwriting path fails rather than weakening the guarantee.
+
+Linux is the documented supported environment for these guarantees. Windows and any other platform without descriptor-relative primitives use an isolated path-based fallback with a named temporary file and `os.replace`/`os.link`, retaining the POSIX mode-based trust gate only where mode bits are meaningful. That fallback does not provide the private-staging or descriptor-pinning guarantees and must not be presented as equivalent. Privileged or automated runs should write to a dedicated output directory, not a shared temporary or group-writable location. Atomic replacement applies within one filesystem and does not promise durability on every filesystem after the sync. Reports and OpenGraph exports share the same 32 MiB serialized-output cap.
 
 ## Synthetic finding example
 

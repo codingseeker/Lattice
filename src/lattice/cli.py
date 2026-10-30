@@ -6,7 +6,9 @@ from lattice import __version__
 from lattice.analysis import AnalysisError, AnalysisMode, analyze_paths
 from lattice.findings import FindingGenerationError, build_report
 from lattice.graph import GraphBuildError, build_graph
+from lattice.input import _escape_diagnostic_text as _escape_terminal_text
 from lattice.input import parse_file
+from lattice.interop import ExportError, serialize_opengraph_export
 from lattice.investigation import (
     InvestigationError,
     build_investigation_report,
@@ -30,7 +32,7 @@ app = typer.Typer(
 
 @app.command()
 def validate(input_file: str) -> None:
-    """Validate a local JSON dataset against the Lattice input contract."""
+    """Validate a local JSON dataset, or standard input when PATH is ``-``."""
     result = parse_file(input_file)
     for diagnostic in result.errors:
         typer.echo(
@@ -39,9 +41,8 @@ def validate(input_file: str) -> None:
         )
     for diagnostic in result.warnings:
         typer.echo(f"WARNING [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}")
-    if not result.valid:
+    if not result.valid or result.data is None:
         raise typer.Exit(code=2)
-    assert result.data is not None
     typer.echo(
         f"Valid schema {result.data.schema_version}: "
         f"{len(result.data.objects)} objects, "
@@ -66,7 +67,7 @@ def graph_summary(input_file: str) -> None:
     try:
         graph = build_graph(result.data)
     except GraphBuildError as exc:
-        typer.echo(f"ERROR [graph_build_error]: {exc}", err=True)
+        typer.echo(f"ERROR [graph_build_error]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
     typer.echo(
         f"Normalized graph built: {graph.number_of_nodes()} nodes, "
@@ -107,14 +108,20 @@ def analyze(
             max_expansions=max_expansions,
         )
     except (AnalysisError, GraphBuildError) as exc:
-        typer.echo(f"ERROR [{type(exc).__name__}]: {exc}", err=True)
+        typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
 
-    typer.echo(f"Mode: {AnalysisMode(result.mode).value}; source: {result.source_id}")
+    typer.echo(
+        _escape_terminal_text(
+            f"Mode: {AnalysisMode(result.mode).value}; source: {result.source_id}"
+        )
+    )
     for index, path in enumerate(result.paths, start=1):
         typer.echo(
-            f"Path {index} to {path.target_id} ({path.length} relationship(s)): "
-            + " -> ".join(path.object_ids)
+            _escape_terminal_text(
+                f"Path {index} to {path.target_id} ({path.length} relationship(s)): "
+                + " -> ".join(path.object_ids)
+            )
         )
         for evidence in path.relationships:
             detail = (
@@ -123,12 +130,14 @@ def analyze(
             )
             if evidence.provenance:
                 detail += f" provenance={evidence.provenance}"
-            typer.echo(detail)
+            typer.echo(_escape_terminal_text(detail))
         for assumption in path.assumptions:
-            typer.echo(f"  Note: {assumption}")
+            typer.echo(_escape_terminal_text(f"  Note: {assumption}"))
     for index, path in enumerate(result.known_omitted_candidates, start=1):
         typer.echo(
-            f"Known omitted candidate {index} (not returned): " + " -> ".join(path.object_ids)
+            _escape_terminal_text(
+                f"Known omitted candidate {index} (not returned): " + " -> ".join(path.object_ids)
+            )
         )
         for evidence in path.relationships:
             detail = (
@@ -137,16 +146,20 @@ def analyze(
             )
             if evidence.provenance:
                 detail += f" provenance={evidence.provenance}"
-            typer.echo(detail)
+            typer.echo(_escape_terminal_text(detail))
     if result.unreachable_targets:
         typer.echo(
-            "No path found within the selected policy and maximum path length for: "
-            + ", ".join(result.unreachable_targets)
+            _escape_terminal_text(
+                "No path found within the selected policy and maximum path length for: "
+                + ", ".join(result.unreachable_targets)
+            )
         )
     if result.unresolved_targets:
         typer.echo(
-            "Target status unresolved because search was truncated: "
-            + ", ".join(result.unresolved_targets)
+            _escape_terminal_text(
+                "Target status unresolved because search was truncated: "
+                + ", ".join(result.unresolved_targets)
+            )
         )
     if result.excluded_relationships:
         typer.echo(
@@ -209,7 +222,7 @@ def report(
         )
         analysis_report = build_report(validation.data, path_result, input_warnings=warnings)
     except (AnalysisError, GraphBuildError, FindingGenerationError) as exc:
-        typer.echo(f"ERROR [{type(exc).__name__}]: {exc}", err=True)
+        typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
 
     try:
@@ -219,7 +232,7 @@ def report(
             else render_terminal_report(analysis_report)
         )
     except ReportSizeError as exc:
-        typer.echo(f"ERROR [ReportSizeError]: {exc}", err=True)
+        typer.echo(f"ERROR [ReportSizeError]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
     if output is None:
         typer.echo(content, nl=False)
@@ -227,9 +240,9 @@ def report(
     try:
         written = write_report_content(content, output, overwrite=force)
     except ReportWriteError as exc:
-        typer.echo(f"ERROR [ReportWriteError]: {exc}", err=True)
+        typer.echo(f"ERROR [ReportWriteError]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
-    typer.echo(f"Wrote {report_format} report to {written}")
+    typer.echo(_escape_terminal_text(f"Wrote {report_format} report to {written}"))
 
 
 @app.command()
@@ -258,11 +271,16 @@ def compare(
             )
         for diagnostic in validation.warnings:
             typer.echo(
-                f"WARNING [{label}:{diagnostic.code}] {diagnostic.location}: {diagnostic.message}"
+                f"WARNING [{label}:{diagnostic.code}] {diagnostic.location}: {diagnostic.message}",
+                err=True,
             )
-    if not before_validation.valid or not after_validation.valid:
+    if (
+        not before_validation.valid
+        or not after_validation.valid
+        or before_validation.data is None
+        or after_validation.data is None
+    ):
         raise typer.Exit(code=2)
-    assert before_validation.data is not None and after_validation.data is not None
     try:
         comparison = compare_snapshots(
             before_validation.data,
@@ -279,7 +297,7 @@ def compare(
             typer.echo(content, nl=False)
         else:
             written = write_report_content(content, output, overwrite=force)
-            typer.echo(f"Wrote comparison report to {written}")
+            typer.echo(_escape_terminal_text(f"Wrote comparison report to {written}"))
     except (
         SnapshotComparisonError,
         AnalysisError,
@@ -287,10 +305,10 @@ def compare(
         FindingGenerationError,
         ReportSizeError,
     ) as exc:
-        typer.echo(f"ERROR [{type(exc).__name__}]: {exc}", err=True)
+        typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
     except ReportWriteError as exc:
-        typer.echo(f"ERROR [ReportWriteError]: {exc}", err=True)
+        typer.echo(f"ERROR [ReportWriteError]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
 
 
@@ -316,7 +334,10 @@ def investigate(
             f"ERROR [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}", err=True
         )
     for diagnostic in validation.warnings:
-        typer.echo(f"WARNING [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}")
+        typer.echo(
+            f"WARNING [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}",
+            err=True,
+        )
     if not validation.valid or validation.data is None:
         raise typer.Exit(code=2)
     try:
@@ -335,7 +356,7 @@ def investigate(
             typer.echo(content, nl=False)
         else:
             written = write_report_content(content, output, overwrite=force)
-            typer.echo(f"Wrote investigation report to {written}")
+            typer.echo(_escape_terminal_text(f"Wrote investigation report to {written}"))
     except (
         AnalysisError,
         GraphBuildError,
@@ -343,11 +364,59 @@ def investigate(
         InvestigationError,
         ReportSizeError,
     ) as exc:
-        typer.echo(f"ERROR [{type(exc).__name__}]: {exc}", err=True)
+        typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
     except ReportWriteError as exc:
-        typer.echo(f"ERROR [ReportWriteError]: {exc}", err=True)
+        typer.echo(f"ERROR [ReportWriteError]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
+
+
+@app.command()
+def export(
+    input_file: str,
+    output: str | None = typer.Option(None, "--output", "-o"),
+    force: bool = typer.Option(False, "--force"),
+) -> None:
+    """Export a schema 1.0 dataset as a BloodHound CE v9.8.0 OpenGraph JSON payload.
+
+    Export only: the adapter writes a local file for manual upload; it never
+    contacts a BloodHound instance or directory, and dataset-level metadata is
+    not exported. See docs/interoperability.md for the mapping and limits.
+    """
+    if force and output is None:
+        typer.echo("ERROR: --force requires --output", err=True)
+        raise typer.Exit(code=2)
+    validation = parse_file(input_file)
+    for diagnostic in validation.errors:
+        typer.echo(
+            f"ERROR [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}", err=True
+        )
+    if not validation.valid or validation.data is None:
+        raise typer.Exit(code=2)
+    for diagnostic in validation.warnings:
+        typer.echo(
+            f"WARNING [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}", err=True
+        )
+    try:
+        content = serialize_opengraph_export(validation.data)
+    except (ExportError, ReportSizeError) as exc:
+        typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    if output is None:
+        typer.echo(content, nl=False)
+        return
+    try:
+        written = write_report_content(content, output, overwrite=force)
+    except ReportWriteError as exc:
+        typer.echo(f"ERROR [ReportWriteError]: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    dataset = validation.data
+    typer.echo(
+        _escape_terminal_text(
+            f"OpenGraph export ({len(dataset.objects)} nodes, "
+            f"{len(dataset.relationships)} edges) written to {written}"
+        )
+    )
 
 
 @app.callback()

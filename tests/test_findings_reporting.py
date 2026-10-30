@@ -298,10 +298,23 @@ def test_terminal_report_includes_evidence_remediation_and_caveats() -> None:
     assert "Security caveat" in terminal
 
 
+def test_terminal_report_escapes_warning_text() -> None:
+    dataset = _dataset()
+    report = build_report(
+        dataset,
+        _result(dataset),
+        input_warnings=("warning \u009b \u202e text",),
+    )
+    terminal = render_terminal_report(report)
+    assert "\u009b" not in terminal
+    assert "\u202e" not in terminal
+    assert "warning \\x9b \\u202e text" in terminal
+
+
 def test_report_writer_refuses_overwrite_and_allows_explicit_force(tmp_path: Path) -> None:
     destination = tmp_path / "report.json"
     write_report_content("first\n", destination)
-    with pytest.raises(ReportWriteError, match="already exists"):
+    with pytest.raises(ReportWriteError, match="output file already exists"):
         write_report_content("second\n", destination)
     write_report_content("second\n", destination, overwrite=True)
     assert destination.read_text(encoding="utf-8") == "second\n"
@@ -322,7 +335,7 @@ def test_report_output_size_is_bounded(monkeypatch: pytest.MonkeyPatch, tmp_path
 def test_report_writer_errors_cleanly_for_missing_directory_and_write_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with pytest.raises(ReportWriteError, match="could not write"):
+    with pytest.raises(ReportWriteError, match="could not write output file"):
         write_report_content("body", tmp_path / "missing" / "report.txt")
 
     def fail_link(*args, **kwargs):
@@ -333,6 +346,12 @@ def test_report_writer_errors_cleanly_for_missing_directory_and_write_failure(
         write_report_content("body", tmp_path / "failed.txt")
     assert not (tmp_path / "failed.txt").exists()
     assert not list(tmp_path.glob(".failed.txt.*.tmp"))
+
+
+@pytest.mark.parametrize("path", ["embedded\x00nul", "\ud800"])
+def test_report_writer_rejects_unusable_path_text(path: str) -> None:
+    with pytest.raises(ReportWriteError, match="output path"):
+        write_report_content("body\n", path)
 
 
 def test_report_cli_writes_json_and_refuses_overwrite_without_force(tmp_path: Path) -> None:

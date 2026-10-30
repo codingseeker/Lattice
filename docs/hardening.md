@@ -6,6 +6,7 @@
 | --- | ---: |
 | Input file or text | 10 MiB |
 | JSON nesting | 128 levels |
+| Integer component digits | 4,096 Lattice policy (fractional and exponent digits excluded); CPython's configured integer-conversion guard can be lower, and `0` disables that interpreter guard |
 | Objects / relationships | 100,000 each |
 | Metadata per object | 64 entries |
 | Object identifier | 256 characters |
@@ -13,17 +14,66 @@
 | Metadata key / string value | 128 / 2,048 characters |
 | Provenance source | 2,048 characters |
 | Validation diagnostics | 100, followed by an omission notice |
+| Diagnostic location component or duplicate-key echo | 64 characters per component/key, plus an ellipsis marker |
 | Analyzed graph | 100,000 nodes and 100,000 edges |
 | Path length | default 8, maximum 32 |
 | Returned paths | default 100, maximum 10,000 |
 | Relationship expansions | default 100,000, maximum 1,000,000 |
-| Serialized report | 32 MiB |
+| Serialized report or OpenGraph export | 32 MiB |
 
-These are implementation safety bounds, not promises that every dataset at the maximum will fit available system memory. Analysis is bounded, and a result can report that its path or expansion cap was reached.
+These are implementation safety bounds, not promises that every dataset at the maximum will fit available system memory. Analysis is bounded, and a result can report that its path or expansion cap was reached. The 64-character echo bound applies to Pydantic location components and duplicate-JSON-key text; semantic diagnostic messages can include object IDs up to the schema's 256-character limit.
+
+## Input file policy
+
+`lattice.input.parse_file` accepts only regular files. Directories, FIFOs, Unix
+sockets, block devices, character devices, and other special files are rejected
+with the `unsupported_input_type` diagnostic before their contents are read.
+
+- Symlinks are followed, preserving the previous behavior. A symlink that
+  resolves to a regular file is accepted; a symlink that resolves to a special
+  file or directory is rejected like its target. A dangling symlink is an
+  `input_read_error`.
+- The path is inspected with `stat()` for an early diagnostic, then opened
+  read-only with `O_NONBLOCK`, `O_CLOEXEC`, `O_NOCTTY`, and `O_BINARY` where the
+  platform provides them. The opened descriptor is validated with `fstat()`
+  before any bytes are read. Because the descriptor check is authoritative, a
+  path replaced between the preflight check and the open cannot bypass the type
+  check.
+- `O_NONBLOCK` prevents a FIFO open from waiting for a writer. No read is issued
+  until the descriptor is confirmed to be a regular file.
+- The existing 10 MiB cap still applies. The descriptor's reported size is
+  checked first, then a bounded read loop reads at most 10 MiB + 1 bytes, so a
+  file that grows during the read cannot exceed the limit.
+- Input paths remain caller-selected. The policy does not protect against a
+  writable parent directory, a malicious symlink placed by another local user,
+  or a regular file that changes contents during analysis.
+- Portability: on a platform without `O_NONBLOCK`, `fstat()` still rejects
+  special files after the open, but a path replaced with a FIFO between
+  `stat()` and `open()` could wait during the open. The supported Linux
+  environment provides `O_NONBLOCK`.
+- Shell process substitution such as `<(command)` is a pipe rather than a
+  regular file and is rejected. Materialize generated JSON into a regular file
+  before passing it to Lattice. The explicit `-` input argument is the supported
+  way to read a pipe or redirect: it reads bounded bytes from standard input
+  rather than opening an arbitrary special file by path.
+
+## Diagnostic and local-output safety
+
+- Every diagnostic location and message is escaped when the diagnostic is constructed. C0/C1 terminal controls, Unicode bidi overrides, zero-width formatting characters, line/paragraph separators, and lone surrogates become printable `\xNN`/`\uNNNN` text, so a hostile metadata key or duplicate field cannot inject ANSI sequences, hide identifiers, forge or break report lines, or break terminal encoding. Machine-readable JSON is not passed through this terminal escaper, so JSON data remains unchanged. This is defense in depth: terminal output is still untrusted text and should not be interpreted as a control channel.
+- Report, comparison, investigation, and OpenGraph output files are written through an owner-only `0600` file inside a private staging directory (`0700`) and published relative to pinned parent and staging directory descriptors where the platform provides them. The staging directory is opened without following symlinks and verified from its descriptor to be owned by the effective UID with no group or other permissions. Without `--force`, descriptor-relative hard-link publication cannot replace an existing destination. With `--force`, an existing destination may be replaced only after the trust check, re-applied to the entry present at publication; an absent destination is created only with hard-link publication, so a concurrent creator wins rather than being replaced, even with `--force`.
+- `--force` replacement of an existing destination is permitted only when the directory is not writable by group or other, or when it is a root-owned sticky directory, Lattice is not root, and the existing destination is owned by the effective UID. Replacement is refused in a group- or other-writable non-sticky directory, in a sticky directory owned by another non-root UID, in a sticky directory owned by the process UID, and for root in any group- or other-writable directory. A destination absent at initial inspection is never replaced, even with `--force`, and is created by hard link instead. The diagnostic recommends a dedicated output directory. The final rename is not type-conditional; the protection comes from pinned directories, hard-link creation for initially absent destinations, and the replacement trust gate, not from an atomic type check.
+- The writer refuses to replace directories, devices, FIFOs, sockets, and other non-regular destinations, including with `--force`. A symlink destination is replaced as a link; its target is never written through. Replacing one hard-link entry leaves other links to the original inode unchanged.
+- The trust gate uses POSIX mode bits and ownership. It cannot fully describe ACLs, NFSv4 ACLs, or every network-filesystem authorization model, and changes to ownership or ACLs during a write remain outside Lattice's control. Linux is the supported environment for these guarantees. Platforms without descriptor-relative primitives use an isolated path-based fallback that does not provide the same race protection; privileged or automated runs should use a dedicated output directory.
+- Reports contain a canonical input SHA-256 fingerprint, not the input filesystem path. The fingerprint is an integrity aid, not a signature and not proof that the input was authentic.
+- Diagnostic text can still contain schema-bounded object IDs, names, and provenance values. Treat generated files and terminal output as sensitive and review them before sharing.
+
+## CI security gates
+
+The repository CI workflow (`.github/workflows/ci.yml`) runs the test suite on Python 3.11–3.14, Ruff lint (including the `S` security rules), formatting, strict mypy, `pip check`, `pip-audit` against the resolved environment, and checksum-verified `gitleaks` scans of Git history and the working tree. GitHub Actions are pinned to reviewed tag commits and the workflow has read-only `contents` permission. These checks reduce known classes of supply-chain and secret-exposure risk; passing them does not prove the application is secure, and CI does not replace the release checklist or human review.
 
 ## Synthetic pipeline benchmark
 
-Run `python benchmarks/benchmark_pipeline.py --sizes 100,1000,5000 --shapes star,branching --repeats 3`. It reports uninstrumented median `perf_counter` time for parsing/validation, graph construction, path analysis, findings, report assembly, JSON serialization, and end-to-end processing. Python allocation peaks are measured in a separate `tracemalloc` run. Process high-water RSS is measured in a fresh, uninstrumented worker per workload and includes interpreter/import cost. End-to-end timing starts from an already generated in-memory JSON string and ends after JSON report serialization; generator and subprocess startup time are excluded. The script reports input/object/edge/report counts, paths/findings, limits, completeness, and truncation. It includes environment/dependency metadata, input hashes, and source-file fingerprints; the revision is null because this workspace has no usable Git metadata. No runtime dependency was added.
+Run `python benchmarks/benchmark_pipeline.py --sizes 100,1000,5000 --shapes star,branching --repeats 3`. It reports uninstrumented median `perf_counter` time for parsing/validation, graph construction, path analysis, findings, report assembly, JSON serialization, and end-to-end processing. Python allocation peaks are measured in a separate `tracemalloc` run. Process high-water RSS is measured in a fresh, uninstrumented worker per workload and includes interpreter/import cost. End-to-end timing starts from an already generated in-memory JSON string and ends after JSON report serialization; generator and subprocess startup time are excluded. The script reports input/object/edge/report counts, paths/findings, limits, completeness, and truncation. It includes environment/dependency metadata, input hashes, and source-file fingerprints. Both scripts record the repository `HEAD` revision when Git metadata is available (`null` otherwise) and SHA-256 hashes of the source files listed in the fingerprint. The revision does not capture uncommitted or untracked working-tree state, and the hash covers only those listed files. No runtime dependency was added.
 
 Reference run: CPython 3.14.8, Linux x86_64, NetworkX 3.7, Pydantic 2.13.5, Typer 0.27.2; three timing repeats. Times are milliseconds; memory is KiB. All six cases returned 10 paths and 10 findings, complete and not truncated.
 

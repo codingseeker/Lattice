@@ -2,6 +2,12 @@
 
 `lattice investigate INPUT --source ID --target ID [--target ID ...]` runs the existing bounded analysis and emits `investigation_schema_version: "1.0"`. The document embeds the unchanged report schema 1.1, then adds deterministic investigation cases, review-queue ordering, and bounded hypothetical relationship-removal estimates.
 
+## CLI output contract
+
+`INPUT` may be `-` to read the dataset from standard input. On success without `--output`, `investigate` writes exactly one investigation JSON document to standard output. Input warnings and errors go to standard error, so they cannot corrupt that document. Malformed or invalid input exits with status `2`, writes diagnostics to standard error, and writes no partial JSON to standard output. Successful runs exit with status `0` even when warnings are reported.
+
+With `--output PATH`, the JSON document is written to `PATH` using the atomic, non-overwriting write path described in [reporting.md](reporting.md), and standard output receives only a short confirmation line. Warnings and errors still go to standard error. `--force` is required to replace an existing output file and is rejected with status `2` when used without `--output`. Serialization, output-size, and output-write failures exit with status `2` and report the error on standard error.
+
 ## Investigation grouping
 
 Findings are connected into cases when returned-path evidence shares an exact relationship ID or an intermediate object ID. Source and target endpoints alone do not join cases. Groups are connected components, so overlap can join several findings transitively. Case IDs are SHA-256-derived from sorted finding IDs. This is an evidence-overlap heuristic; it does not establish one root cause.

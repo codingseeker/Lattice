@@ -73,3 +73,67 @@ The current benchmark command and six-workload results do not establish real-wor
 - **Residual risks:** False path interpretation; unmodeled security transitions; stale or incomplete input; unsupported relationship semantics; uncalibrated qualitative confidence labels; synthetic-only validation; no controlled BloodHound comparison; unavailable current isolated build/install due DNS; unavailable exact OpenGraph v9.8.0 schemas and NOTICE; empty Git metadata; and no independent external review.
 - **Owner-only acceptance:** Pending. No human owner was impersonated and no owner approval is claimed. M9 remains **in progress** until the authorized owner records risk acceptance and isolated build/install verification can be reproduced. M8 remains **blocked** until exact schema and applicable licensing/attribution obligations are verified.
 - **Date:** 2026-10-25.
+
+## Independent audit re-verification (2026-10-26)
+
+The sections above are dated historical records. This re-verification was performed as an independent M7–M11 audit with a different environment: the workspace git repository is fully usable (branch `main`, commit `1b7599a` on `main` at run time), the network is reachable (PyPI/uv downloads succeeded), so the 2026-10-25 "network-blocked"/"empty `.git`" limitations no longer apply. All changes produced by this audit remain uncommitted working-tree changes (`git status`/`git diff` verifiable); no commit, push, tag, or remote operation was performed.
+
+- **Environment:** The historical five-version matrix used isolated CPython 3.11.17, 3.12.13, 3.13.17, 3.14.8, and 3.15.1; `uv 0.13.5`; Fedora 43 x86_64. The repository `.venv` used for the current run is a separate CPython 3.14.6 environment (uv Python 3.14 base); it was not part of the historical matrix, and the matrix was not rerun.
+- **Full suite:** `python -m pytest -q` → **161 passed** on every matrix interpreter (142 pre-audit + 4 input-hardening regression tests + 15 interop adapter tests). Ruff `check .` and `format --check .` passed on every matrix interpreter; strict `mypy src` passed on every matrix interpreter (12 source files; 11 before `lattice.interop`).
+- **CLI smoke checks (repo venv):** `--version` (0.1.0), `validate`, `analyze --source … --target …`, `report … --format json`, `compare` (comparison schema 1.0), `investigate` (investigation schema 1.0), and the new `export` (OpenGraph JSON, exit 0) all exited 0; a 5000-digit integer-literal input exited 2 with a single-line `ERROR [numeric_literal_too_long]` diagnostic and no traceback; an over-length string input exited 2 with a bounded `schema_validation` diagnostic.
+- **Synthetic benchmark:** `benchmark_pipeline.py --sizes 100,1000,5000 --repeats 3` passed; six workloads, all complete and untruncated, 10 paths/10 findings/0 omitted candidates each. Largest star workload: 538.579 ms end-to-end median, 73,284 KiB fresh-process peak RSS, 53,921-byte report; largest branching workload: 512.466 ms, 72,776 KiB, 94,272 bytes. Raw output: `/tmp/opencode/bench.out` (repository-uncommitted record). Timing differs per run and from the 2026-10-25 record (244.047 ms); both are synthetic local measurements. `evaluate_scenarios.py` passed with structural 9 TP/0 FP/0 FN and membership-context 8/0/0 across the catalog's known-complete cases; security-transition metrics remain not evaluable as before. Git revision `1b7599a8a13d…` is recorded in both outputs.
+- **Wheel build and clean install:** `uv build --wheel` succeeded in isolated mode this time (network available; the 2026-10-25 DNS failure did not recur). `lattice_ad_analysis-0.1.0-py3-none-any.whl` installed dependency-resolved into a fresh venv (`uv venv` + `uv pip install`, system site packages disabled). From `/tmp`, outside the source tree: `--version`, `validate`, `report --format json` (schema 1.1 parsed), and `export` (3 nodes / 1 edge OpenGraph JSON) all exited 0. `uv pip check` passed (14 packages). Wheel contents: **17 entries** — 12 `lattice/*.py` modules (now including `interop.py`) plus 5 dist-info metadata files; no fixtures, tests, or local environment data.
+- **Advisory scan:** `pip-audit 2.10.1` (default PyPI advisory source) over the site-packages of the wheel-install venv, the repo venv, and the 3.11.17/3.12.13/3.13.17/3.15.1 matrix venvs: **no known vulnerabilities** in every scan; the unpublished local `lattice-ad-analysis 0.1.0` distribution is skipped by the service as before.
+- **M8 re-verification:** the exact v9.8.0 gate was completed and passed on 2026-10-26 (tag `v9.8.0` commit `1759e1638435595def27eb3ff3c5a6fc32832ddc`, Apache-2.0, no NOTICE file, pinned schemas reviewed); the export-only adapter is implemented (`lattice.interop`, CLI `lattice export`) with 15 tests at the time of that run (the current suite collects 16 after a later empty-name regression test) and [interoperability.md](interoperability.md) documentation. **Live CE ingest remains UNVERIFIED** — no running CE instance existed in the audit environment, so no ingest-compatibility claim is made.
+- **Input hardening:** three defects found and fixed in this audit cycle (unhandled CPython integer-conversion-limit crash; nondeterministic pydantic diagnostic locations containing function/object representations; unbounded diagnostic echo). Regression tests were added (`tests/test_input.py`); the exact-limit (4096 digits) input still validates and the one-over input is rejected with the bounded `numeric_literal_too_long` diagnostic.
+- **Standing limits (unchanged):** synthetic-only validation, no real-AD ground truth, no comparative performance claim, security transitions unmodeled, and no independent external review of this record.
+- **Status:** engineering validation re-verified on 2026-10-26; this is not owner risk acceptance and not a release approval. M9 remains in progress pending the authorized owner's decision; M8 is complete with the documented live-ingest verification boundary.
+
+## Final stabilization re-check (2026-10-26)
+
+This repository-environment re-check followed the focused interop determinism/empty-name fixes and the reporting/benchmark documentation clarifications above. It is not a rerun of the five-version matrix: this run used the repository `.venv` interpreter, CPython 3.14.6, which is distinct from the historical matrix's CPython 3.14.8 environment recorded above.
+
+- `.venv/bin/python` (CPython 3.14.6): `python -m pytest -q`: **193 passed**.
+- `.venv/bin/ruff check .` and `.venv/bin/ruff format --check .`: passed (38 files formatted).
+- `.venv/bin/mypy src`: passed (12 source files).
+- `git diff --check`: exit 0.
+- The interop suite collects 16 tests; the full suite's added tests remain uncommitted. HEAD stayed at `1b7599a8a13ded5126c19b97386e03fca5dc31d0`, and no files were staged.
+- Live CE ingest remains unverified; the benchmark revision metadata identifies `HEAD` and does not capture uncommitted changes.
+
+## Security regression and CI verification (2026-10-29)
+
+This section records a focused security pass over the local CLI. It is not a
+five-version matrix rerun and does not certify a release.
+
+- **Baseline observed before changes:** 199 tests passed; Ruff lint/format and
+  strict mypy passed; `pip-audit` was not installed in the repository
+  environment; no `.github/workflows` directory existed; no repository secret
+  scan had been recorded. Working-tree changes from earlier milestones,
+  including the interop adapter, were preserved.
+- **Confirmed findings fixed:** diagnostic terminal-control injection (L-01)
+  and replacement of non-regular output destinations with `--force` (L-02).
+  Ruff's `S` security rules were enabled and three production `assert`
+  invariants were replaced with explicit checks (L-04). A least-privilege CI
+  workflow with pinned Actions, dependency audit, and secret scan was added
+  (L-03). See [threat-model.md](threat-model.md) for severity and evidence.
+- **Verification executed:** `.venv/bin/python` (CPython 3.14.6):
+  `python -m pytest -q` → **211 passed**; `ruff check .` and
+  `ruff format --check .` → passed; `mypy src` → passed (12 source files).
+  `pip-audit 2.10.1` against the resolved repository environment → **no known
+  vulnerabilities**. `gitleaks 8.30.1` `git` and `dir` scans → **no leaks
+  found**. The workflow YAML parses successfully, but `yamllint` exits nonzero
+  for style findings, including line-length errors and the YAML 1.1 truthy
+  warning associated with `on:`.
+- **Not executed:** the GitHub Actions workflow itself was not run in this
+  environment. The Python 3.11–3.13 matrix legs, container checks, database
+  integration tests, and deployment-configuration checks were not run because
+  this repository has no container, database, or service deployment. Live
+  BloodHound CE ingest remains unverified.
+- **Security regression tests added:** `tests/test_security_regressions.py`
+  covers diagnostic escaping, owner-only output permissions, refusal of
+  non-regular destinations, symlink non-following, concurrent non-overwriting
+  writes, and input-path non-disclosure. Each test names its security
+  requirement; the tests are behavioral checks, not proof of security.
+- **Residual risks:** no at-rest encryption, no signed releases/SBOM, no
+  dependency lockfile, no audit log, and no multi-user authorization model.
+  These are documented in [threat-model.md](threat-model.md) and the roadmap.

@@ -2,6 +2,12 @@
 
 `lattice compare BEFORE AFTER --source ID --target ID [--target ID ...]` compares two already supplied schema 1.0 JSON files. It is offline and does not collect or synchronize directory data. The JSON output has `comparison_schema_version: "1.0"`; it does not alter the existing analysis report schema 1.1.
 
+## CLI output contract
+
+Either `BEFORE` or `AFTER` may be `-` to read that snapshot from standard input; use `-` for at most one input because the stream is consumed once. On success without `--output`, `compare` writes exactly one JSON document to standard output. Input warnings and errors go to standard error, so they cannot corrupt that document. Malformed or invalid input exits with status `2`, writes diagnostics to standard error, and writes no partial JSON to standard output. Successful runs exit with status `0` even when warnings are reported.
+
+With `--output PATH`, the JSON document is written to `PATH` using the atomic, non-overwriting write path described in [reporting.md](reporting.md), and standard output receives only a short confirmation line. Warnings and errors still go to standard error. `--force` is required to replace an existing output file and is rejected with status `2` when used without `--output`. Serialization, output-size, and output-write failures exit with status `2` and report the error on standard error.
+
 ## Compatibility and identity
 
 The schema versions must match. Optional metadata `lattice_snapshot_source` and `lattice_snapshot_scope` must match exactly when present on both snapshots; a mismatch rejects comparison. Both values must be present on both sides before Lattice treats object and relationship IDs as stable identities or runs path/finding comparison. Without them, Lattice still reports ID-based record differences as `possibly_added`, `possibly_removed`, or `possibly_changed`, marks compatibility `qualified`, and skips path/finding impact. There is no fuzzy identity or rename inference.

@@ -92,7 +92,10 @@ def _diff_records(
         left = before_by_id.get(identifier)
         right = after_by_id.get(identifier)
         if left is None:
-            assert right is not None
+            if right is None:
+                raise SnapshotComparisonError(
+                    f"internal comparison error for {kind} record {identifier!r}"
+                )
             status = "added" if identity_verified else "possibly_added"
             changes.append(
                 {

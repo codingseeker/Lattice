@@ -7,6 +7,7 @@ import hashlib
 import importlib.metadata
 import json
 import platform
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -138,6 +139,23 @@ def evaluate(catalog: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _git_revision() -> str | None:
+    """Read the current Git revision; None when Git metadata is unavailable."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    revision = result.stdout.strip()
+    return revision or None
+
+
 def _source_fingerprint() -> dict[str, Any]:
     paths = [
         ROOT / "src/lattice/analysis.py",
@@ -153,7 +171,7 @@ def _source_fingerprint() -> dict[str, Any]:
         for path in paths
     }
     return {
-        "git_revision": None,
+        "git_revision": _git_revision(),
         "source_file_sha256": hashes,
         "code_fingerprint_sha256": hashlib.sha256(
             json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode("utf-8")

@@ -37,7 +37,12 @@ line-length = 100
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
+select = ["E", "F", "I", "UP", "B", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+# Test and benchmark assertions and fixed-argument subprocess calls are expected.
+"tests/*" = ["S101", "S603"]
+"benchmarks/*" = ["S603", "S607"]
 
 [tool.mypy]
 python_version = "3.11"
