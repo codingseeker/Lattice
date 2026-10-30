@@ -6,8 +6,14 @@ import tempfile
 from pathlib import Path
 
 from lattice.findings import AnalysisReport, Finding
+from lattice.input import _escape_diagnostic_text as _escape_terminal_text
 
 MAX_REPORT_BYTES = 32 * 1024 * 1024
+
+
+def _terminal_identifier(value: str) -> str:
+    """Render an untrusted identifier without terminal controls or bidi formatting."""
+    return _escape_terminal_text(value)
 
 
 class ReportWriteError(OSError):
@@ -44,17 +50,20 @@ def serialize_json_report(report: AnalysisReport) -> str:
 
 
 def _render_finding(index: int, finding: Finding) -> list[str]:
+    source_id = _terminal_identifier(finding.source_id)
+    target_id = _terminal_identifier(finding.target_id)
     lines = [
         f"{index}. {finding.title} [{finding.finding_id}]",
         f"   Category: {finding.category.value}",
-        f"   Source: {finding.source_id} -> Target: {finding.target_id}",
+        f"   Source: {source_id} -> Target: {target_id}",
         f"   Mode: {finding.analysis_mode.value}; severity: {finding.severity.value}; "
         f"confidence: {finding.confidence.value}; priority: {finding.priority.value}",
         f"   Explanation: {finding.explanation}",
         "   Supporting paths:",
     ]
     for path in finding.supporting_paths:
-        lines.append(f"     {' -> '.join(path.object_ids)} ({path.length} relationship(s))")
+        object_ids = " -> ".join(_terminal_identifier(value) for value in path.object_ids)
+        lines.append(f"     {object_ids} ({path.length} relationship(s))")
         for relationship in path.relationships:
             provenance = (
                 f" provenance={json.dumps(relationship.provenance, sort_keys=True)}"
@@ -62,8 +71,10 @@ def _render_finding(index: int, finding: Finding) -> list[str]:
                 else " provenance unavailable"
             )
             lines.append(
-                f"       {relationship.relationship_id}: {relationship.source_id} "
-                f"-{relationship.relationship_type}-> {relationship.target_id}{provenance}"
+                f"       {_terminal_identifier(relationship.relationship_id)}: "
+                f"{_terminal_identifier(relationship.source_id)} "
+                f"-{relationship.relationship_type}-> "
+                f"{_terminal_identifier(relationship.target_id)}{provenance}"
             )
     lines.extend(
         [
@@ -99,8 +110,8 @@ def render_terminal_report(report: AnalysisReport) -> str:
         f"Report schema: {report.report_schema_version} | "
         f"Tool: {report.tool_name} {report.tool_version}",
         f"Input fingerprint (SHA-256): {report.input_fingerprint}",
-        f"Analysis: {analysis.mode.value} | source={analysis.source_id} | "
-        f"targets={', '.join(analysis.target_ids)}",
+        f"Analysis: {analysis.mode.value} | source={_terminal_identifier(analysis.source_id)} | "
+        f"targets={', '.join(_terminal_identifier(value) for value in analysis.target_ids)}",
         f"Search status: {status}; examined {analysis.expanded_relationships} relationship(s).",
         "Security caveat: paths and findings represent offline input evidence and modeled "
         "connectivity. They do not confirm live permissions, privilege escalation, "
@@ -123,7 +134,8 @@ def render_terminal_report(report: AnalysisReport) -> str:
         lines.append("Known omitted path candidates (not returned paths):")
         for index, path in enumerate(analysis.known_omitted_candidates, start=1):
             lines.append(
-                f"  Candidate {index}: {' -> '.join(path.object_ids)} "
+                f"  Candidate {index}: "
+                f"{' -> '.join(_terminal_identifier(value) for value in path.object_ids)} "
                 f"({path.length} relationship(s))"
             )
             for evidence in path.relationships:
@@ -133,8 +145,10 @@ def render_terminal_report(report: AnalysisReport) -> str:
                     else " provenance unavailable"
                 )
                 lines.append(
-                    f"    Candidate evidence {evidence.relationship_id}: {evidence.source_id} "
-                    f"-{evidence.relationship_type}-> {evidence.target_id}{provenance}"
+                    f"    Candidate evidence {_terminal_identifier(evidence.relationship_id)}: "
+                    f"{_terminal_identifier(evidence.source_id)} "
+                    f"-{evidence.relationship_type}-> "
+                    f"{_terminal_identifier(evidence.target_id)}{provenance}"
                 )
         lines.append("")
     if report.findings:
