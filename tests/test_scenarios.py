@@ -19,12 +19,15 @@ from lattice.analysis import (
 from lattice.findings import (
     FindingCategory,
     build_report,
+    generate_domain_trust_findings,
+    generate_gpo_link_findings,
     generate_primary_group_findings,
     generate_privileged_findings,
 )
 from lattice.graph import build_graph
 from lattice.input import parse_text, validate_value
 from lattice.reporting import serialize_json_report
+from lattice.rules import evaluate_unmodeled_observations
 
 CATALOG = Path(__file__).parents[1] / "fixtures" / "scenarios" / "catalog.json"
 
@@ -81,6 +84,11 @@ def test_scenario_catalog_matches_validation_paths_and_evidence(case: dict[str, 
         if expected["validation"] == "valid":
             assert validation.valid and validation.data is not None
             assert [item.code for item in validation.warnings] == expected["warning_codes"]
+            if (
+                expected["structural_paths"] is None
+                and expected["membership_context_paths"] is None
+            ):
+                return
         else:
             assert not validation.valid
             assert sorted({item.code for item in validation.errors}) == expected["error_codes"]
@@ -339,3 +347,62 @@ def test_primary_group_scenarios_separate_member_of_and_token_verification() -> 
     mal_validation = validate_value(malformed["input"])
     assert not mal_validation.valid
     assert [item.code for item in mal_validation.errors] == ["invalid_relationship_endpoint_type"]
+
+
+def test_ou_gpo_and_trust_scenarios_keep_limitations_and_uncertainty_explicit() -> None:
+    catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
+    cases = {case["id"]: case for case in catalog["cases"]}
+
+    gpo_pos = cases["gpo_link_privileged_ou"]
+    gpo_pos_val = validate_value(gpo_pos["input"])
+    assert gpo_pos_val.valid and gpo_pos_val.data is not None
+    gpo_findings = generate_gpo_link_findings(gpo_pos_val.data)
+    assert len(gpo_findings) == 1
+    assert gpo_findings[0].category is FindingCategory.GPO_SCOPE_REVIEW
+    assert gpo_findings[0].rule_id == "LATTICE-AD-GPO-LINK-SCOPE-001"
+    assert "does not prove effective GPO application" in gpo_findings[0].explanation
+    assert "WMI filter" in gpo_findings[0].explanation
+    assert any("SYN-CON-1" in item and "SYN-CON-2" in item for item in gpo_findings[0].assumptions)
+
+    gpo_graph = _scenario_graph(gpo_pos)
+    struct = analyze_paths(gpo_graph, "SYN-GPO-1", ["S-1-5-21-100-200-300-512"])
+    assert [edge.relationship_id for edge in struct.paths[0].relationships] == [
+        "SYN-GPL-1",
+        "SYN-CON-1",
+        "SYN-CON-2",
+    ]
+    sem = analyze_paths(
+        gpo_graph, "SYN-GPO-1", ["S-1-5-21-100-200-300-512"], mode=AnalysisMode.SEMANTICS_AWARE
+    )
+    assert sem.paths == ()
+
+    gpo_neg = validate_value(cases["gpo_link_unprivileged_ou_no_finding"]["input"])
+    assert gpo_neg.valid and gpo_neg.data is not None
+    assert generate_gpo_link_findings(gpo_neg.data) == []
+
+    trust_pos = validate_value(cases["domain_trust_cross_domain_with_metadata"]["input"])
+    assert trust_pos.valid and trust_pos.data is not None
+    trust_findings = generate_domain_trust_findings(trust_pos.data)
+    assert len(trust_findings) == 1
+    assert trust_findings[0].category is FindingCategory.DOMAIN_TRUST_REVIEW
+    assert trust_findings[0].rule_id == "LATTICE-AD-DOMAIN-TRUST-001"
+    assert "direction=outbound" in trust_findings[0].explanation
+    assert "trust_type=external" in trust_findings[0].explanation
+    assert "sid_filtering=enabled" in trust_findings[0].explanation
+
+    trust_inc = validate_value(cases["domain_trust_incomplete_metadata_uncertain"]["input"])
+    assert trust_inc.valid and trust_inc.data is not None
+    inc_findings = generate_domain_trust_findings(trust_inc.data)
+    assert len(inc_findings) == 1
+    assert "sid_filtering=unknown (absent in export)" in inc_findings[0].explanation
+    assert any(
+        "Trust direction is absent" in item for item in inc_findings[0].unverified_conditions
+    )
+    assert any("SID filtering status" in item for item in inc_findings[0].unverified_conditions)
+
+    trust_dis = validate_value(cases["domain_trust_disabled_no_finding"]["input"])
+    assert trust_dis.valid and trust_dis.data is not None
+    assert generate_domain_trust_findings(trust_dis.data) == []
+    unmodeled = evaluate_unmodeled_observations(trust_dis.data)
+    assert len(unmodeled) == 1
+    assert unmodeled[0].relationship_id == "SYN-TRUST-DISABLED"

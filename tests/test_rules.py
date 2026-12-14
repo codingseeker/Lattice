@@ -10,6 +10,8 @@ from lattice.cli import app
 from lattice.findings import (
     FindingCategory,
     build_report,
+    generate_domain_trust_findings,
+    generate_gpo_link_findings,
     generate_primary_group_findings,
     generate_privileged_findings,
 )
@@ -17,12 +19,16 @@ from lattice.graph import build_graph
 from lattice.input import validate_value
 from lattice.models import DirectoryDataset
 from lattice.rules import (
+    DOMAIN_TRUST_RULE,
+    GPO_LINK_SCOPE_RULE,
     PRIMARY_GROUP_PRIVILEGED_RULE,
     evaluate_all_extended_rights_permissions,
     evaluate_computer_relationships,
     evaluate_dcsync_permissions,
+    evaluate_domain_trusts,
     evaluate_force_change_password_permissions,
     evaluate_generic_write_permissions,
+    evaluate_gpo_link_scope,
     evaluate_membership_transitions,
     evaluate_primary_group_transitions,
     evaluate_unconstrained_delegation,
@@ -739,3 +745,166 @@ def test_primary_group_out_of_scope_endpoints_fail_closed_and_surface_unmodeled(
     assert len(unmodeled) == 1
     assert unmodeled[0].relationship_id == "PG-BYPASS"
     assert "LATTICE-AD-PRIMARY-GROUP-PRIV-001" in unmodeled[0].reason
+
+
+def test_gpo_link_scope_and_domain_trust_rules_and_analyze_cli(tmp_path: Path) -> None:
+    raw = {
+        "schema_version": "1.0",
+        "objects": [
+            {"id": "GPO-DOMAIN", "type": "gpo", "name": "Default Domain Policy"},
+            {"id": "GPO-OU", "type": "gpo", "name": "Admin Workstation Policy"},
+            {"id": "GPO-LOW", "type": "gpo", "name": "Unprivileged Policy"},
+            {"id": "DOM-1", "type": "domain", "name": "CORP.TEST"},
+            {"id": "DOM-2", "type": "domain", "name": "PARTNER.TEST"},
+            {"id": "OU-PRIV", "type": "ou", "name": "Admin Hosts", "blocks_inheritance": False},
+            {"id": "OU-LOW", "type": "ou", "name": "Regular Hosts"},
+            {"id": "COMP-ADMIN", "type": "computer", "unconstrained_delegation": True},
+            {"id": "USER-LOW", "type": "user"},
+        ],
+        "relationships": [
+            {
+                "id": "GPL-DOM",
+                "source_id": "GPO-DOMAIN",
+                "target_id": "DOM-1",
+                "type": "gpo_link",
+                "enforced": False,
+            },
+            {
+                "id": "GPL-OU",
+                "source_id": "GPO-OU",
+                "target_id": "OU-PRIV",
+                "type": "gpo_link",
+                "enforced": True,
+            },
+            {
+                "id": "CON-PRIV",
+                "source_id": "OU-PRIV",
+                "target_id": "COMP-ADMIN",
+                "type": "contains",
+            },
+            {
+                "id": "GPL-LOW",
+                "source_id": "GPO-LOW",
+                "target_id": "OU-LOW",
+                "type": "gpo_link",
+            },
+            {
+                "id": "CON-LOW",
+                "source_id": "OU-LOW",
+                "target_id": "USER-LOW",
+                "type": "contains",
+            },
+            {
+                "id": "TRUST-BIDIR",
+                "source_id": "DOM-1",
+                "target_id": "DOM-2",
+                "type": "domain_trust",
+                "trust_direction": "bidirectional",
+                "trust_type": "forest",
+                "sid_filtering_enabled": False,
+            },
+        ],
+    }
+    validated = validate_value(raw)
+    assert validated.valid and validated.data is not None
+    dataset = validated.data
+
+    assert GPO_LINK_SCOPE_RULE in list_rules()
+    assert DOMAIN_TRUST_RULE in list_rules()
+
+    gpo_evidence = evaluate_gpo_link_scope(dataset)
+    assert [(item.source_id, item.target_id) for item in gpo_evidence] == [
+        ("GPO-DOMAIN", "DOM-1"),
+        ("GPO-OU", "OU-PRIV"),
+    ]
+    assert gpo_evidence[1].privileged_object_ids == ("COMP-ADMIN",)
+    assert gpo_evidence[1].containment_relationship_ids == ("CON-PRIV",)
+
+    trust_evidence = evaluate_domain_trusts(dataset)
+    assert len(trust_evidence) == 1
+    assert trust_evidence[0].trust_direction == "bidirectional"
+    assert trust_evidence[0].trust_type == "forest"
+    assert trust_evidence[0].sid_filtering_enabled is False
+
+    gpo_findings = generate_gpo_link_findings(dataset)
+    assert len(gpo_findings) == 2
+    assert all(item.category is FindingCategory.GPO_SCOPE_REVIEW for item in gpo_findings)
+    assert all("WMI filter match" in item.explanation for item in gpo_findings)
+
+    trust_findings = generate_domain_trust_findings(dataset)
+    assert len(trust_findings) == 1
+    assert trust_findings[0].category is FindingCategory.DOMAIN_TRUST_REVIEW
+    assert "sid_filtering=disabled" in trust_findings[0].explanation
+
+    dataset_file = tmp_path / "ou_gpo_trust.json"
+    dataset_file.write_text(json.dumps(raw), encoding="utf-8")
+    runner = CliRunner()
+    human = runner.invoke(
+        app, ["analyze", str(dataset_file), "--source", "GPO-OU", "--target", "COMP-ADMIN"]
+    )
+    assert human.exit_code == 0, human.output
+    assert "Observed GPO links targeting domains or privileged OUs: 2" in human.output
+    assert "Observed cross-domain trust relationships requiring review: 1" in human.output
+
+    as_json = runner.invoke(
+        app,
+        ["--json", "analyze", str(dataset_file), "--source", "GPO-OU", "--target", "COMP-ADMIN"],
+    )
+    assert as_json.exit_code == 0, as_json.output
+    payload = json.loads(as_json.stdout)
+    assert len(payload["gpo_links"]) == 2
+    assert len(payload["domain_trusts"]) == 1
+
+
+def test_gpo_link_and_domain_trust_scope_validation_and_unmodeled_fail_closed() -> None:
+    bad_blocks_inheritance = validate_value(
+        {
+            "schema_version": "1.0",
+            "objects": [{"id": "DOM-1", "type": "domain", "blocks_inheritance": True}],
+            "relationships": [],
+        }
+    )
+    assert not bad_blocks_inheritance.valid
+    assert bad_blocks_inheritance.errors[0].code == "invalid_property_scope"
+
+    bad_enforced = validate_value(
+        {
+            "schema_version": "1.0",
+            "objects": [{"id": "OU-1", "type": "ou"}, {"id": "U-1", "type": "user"}],
+            "relationships": [
+                {
+                    "id": "CON-1",
+                    "source_id": "OU-1",
+                    "target_id": "U-1",
+                    "type": "contains",
+                    "enforced": True,
+                }
+            ],
+        }
+    )
+    assert not bad_enforced.valid
+    assert bad_enforced.errors[0].code == "invalid_property_scope"
+
+    bypassed = DirectoryDataset.model_validate(
+        {
+            "schema_version": "1.0",
+            "objects": [
+                {"id": "U-1", "type": "user"},
+                {"id": "OU-1", "type": "ou"},
+                {"id": "DOM-1", "type": "domain"},
+            ],
+            "relationships": [
+                {"id": "GPL-BYPASS", "source_id": "U-1", "target_id": "OU-1", "type": "gpo_link"},
+                {
+                    "id": "TRUST-SELF",
+                    "source_id": "DOM-1",
+                    "target_id": "DOM-1",
+                    "type": "domain_trust",
+                },
+            ],
+        }
+    )
+    assert evaluate_gpo_link_scope(bypassed) == ()
+    assert evaluate_domain_trusts(bypassed) == ()
+    unmodeled = evaluate_unmodeled_observations(bypassed)
+    assert {item.relationship_id for item in unmodeled} == {"GPL-BYPASS", "TRUST-SELF"}

@@ -41,19 +41,45 @@ Identifier = Annotated[
 
 
 class ObjectType(StrEnum):
-    """Initial object categories represented by the input contract."""
+    """Object categories represented by the input contract."""
 
     USER = "user"
     GROUP = "group"
     COMPUTER = "computer"
     DOMAIN = "domain"
+    OU = "ou"
+    GPO = "gpo"
+
+
+class TrustDirection(StrEnum):
+    """Observed domain trust direction reported in source exports."""
+
+    INBOUND = "inbound"
+    OUTBOUND = "outbound"
+    BIDIRECTIONAL = "bidirectional"
+    DISABLED = "disabled"
+
+
+class TrustType(StrEnum):
+    """Observed Active Directory trust type reported in source exports."""
+
+    PARENT_CHILD = "parent_child"
+    CROSS_LINK = "cross_link"
+    FOREST = "forest"
+    EXTERNAL = "external"
+    TREE_ROOT = "tree_root"
+    MIT = "mit"
+    UNKNOWN = "unknown"
 
 
 class RelationshipType(StrEnum):
-    """Observed membership, computer access/session, and selected SharpHound ACE records."""
+    """Observed membership, scope, trust, computer access/session, and ACE records."""
 
     MEMBER_OF = "member_of"
     PRIMARY_GROUP = "primary_group"
+    CONTAINS = "contains"
+    GPO_LINK = "gpo_link"
+    DOMAIN_TRUST = "domain_trust"
     GENERIC_ALL = "generic_all"
     GENERIC_WRITE = "generic_write"
     WRITE_DACL = "write_dacl"
@@ -105,6 +131,7 @@ class DirectoryObject(StrictModel):
         | None
     ) = None
     unconstrained_delegation: bool | None = None
+    blocks_inheritance: bool | None = None
 
 
 class Provenance(StrictModel):
@@ -125,6 +152,10 @@ class Relationship(StrictModel):
     target_id: Identifier
     type: RelationshipType = Field(strict=False)
     provenance: Provenance | None = None
+    enforced: bool | None = None
+    trust_direction: TrustDirection | None = Field(default=None, strict=False)
+    trust_type: TrustType | None = Field(default=None, strict=False)
+    sid_filtering_enabled: bool | None = None
 
 
 class DirectoryDataset(StrictModel):

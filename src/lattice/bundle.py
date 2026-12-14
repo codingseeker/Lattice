@@ -24,6 +24,8 @@ from lattice.casework import read_casework
 from lattice.findings import (
     generate_acl_permission_findings,
     generate_computer_relationship_findings,
+    generate_domain_trust_findings,
+    generate_gpo_link_findings,
     generate_primary_group_findings,
     generate_privileged_findings,
     generate_unconstrained_delegation_findings,
@@ -139,6 +141,8 @@ def _snapshot_findings(
         + generate_acl_permission_findings(dataset)
         + generate_computer_relationship_findings(dataset)
         + generate_unconstrained_delegation_findings(dataset)
+        + generate_gpo_link_findings(dataset)
+        + generate_domain_trust_findings(dataset)
     )
     serialized = [item.model_dump(mode="json") for item in findings]
     serialized.sort(key=lambda item: str(item["finding_id"]))

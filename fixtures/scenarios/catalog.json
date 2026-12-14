@@ -405,6 +405,248 @@
         ],
         "evidence_references": []
       }
+    },
+    {
+      "id": "gpo_link_privileged_ou",
+      "rationale": "A GPO linked to an OU structurally containing Domain Admins via nested OU containment generates a GPO scope review finding with explicit limitations.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [
+          {"id": "SYN-GPO-1", "type": "gpo", "name": "Tier0-Baseline"},
+          {"id": "SYN-OU-1", "type": "ou", "name": "Admin-OUs", "blocks_inheritance": true},
+          {"id": "SYN-OU-SUB", "type": "ou", "name": "Tier0-Groups"},
+          {"id": "S-1-5-21-100-200-300-512", "type": "group", "name": "Domain Admins"}
+        ],
+        "relationships": [
+          {
+            "id": "SYN-GPL-1",
+            "source_id": "SYN-GPO-1",
+            "target_id": "SYN-OU-1",
+            "type": "gpo_link",
+            "enforced": true,
+            "provenance": {"source_record_id": "SYN-ROW-GPL1", "source": "synthetic OU export"}
+          },
+          {
+            "id": "SYN-CON-1",
+            "source_id": "SYN-OU-1",
+            "target_id": "SYN-OU-SUB",
+            "type": "contains",
+            "provenance": {"source_record_id": "SYN-ROW-CON1", "source": "synthetic OU export"}
+          },
+          {
+            "id": "SYN-CON-2",
+            "source_id": "SYN-OU-SUB",
+            "target_id": "S-1-5-21-100-200-300-512",
+            "type": "contains",
+            "provenance": {"source_record_id": "SYN-ROW-CON2", "source": "synthetic OU export"}
+          }
+        ]
+      },
+      "expected": {
+        "validation": "valid",
+        "warning_codes": [],
+        "structural_paths": null,
+        "membership_context_paths": null,
+        "security_transition_status": "not_modeled",
+        "unknowns": [
+          "GPO link presence does not verify effective GPO application, WMI filter match, security filtering, or RSOP precedence."
+        ],
+        "evidence_references": ["SYN-GPL-1", "SYN-CON-1", "SYN-CON-2"]
+      }
+    },
+    {
+      "id": "gpo_link_unprivileged_ou_no_finding",
+      "rationale": "A GPO linked to an OU containing only non-privileged objects is structurally valid and emits no privileged GPO scope finding.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [
+          {"id": "SYN-GPO-2", "type": "gpo", "name": "Workstation-Wallpaper"},
+          {"id": "SYN-OU-2", "type": "ou", "name": "Standard-Users"},
+          {"id": "SYN-U-LOW", "type": "user", "name": "Standard User"}
+        ],
+        "relationships": [
+          {
+            "id": "SYN-GPL-2",
+            "source_id": "SYN-GPO-2",
+            "target_id": "SYN-OU-2",
+            "type": "gpo_link",
+            "enforced": false
+          },
+          {
+            "id": "SYN-CON-3",
+            "source_id": "SYN-OU-2",
+            "target_id": "SYN-U-LOW",
+            "type": "contains"
+          }
+        ]
+      },
+      "expected": {
+        "validation": "valid",
+        "warning_codes": [],
+        "structural_paths": null,
+        "membership_context_paths": null,
+        "security_transition_status": "not_modeled",
+        "unknowns": [
+          "Non-privileged OU links are not surfaced by LATTICE-AD-GPO-LINK-SCOPE-001."
+        ],
+        "evidence_references": ["SYN-GPL-2", "SYN-CON-3"]
+      }
+    },
+    {
+      "id": "gpo_link_invalid_source_rejected",
+      "rationale": "A user object cannot be the source of a gpo_link relationship; input validation fails closed with invalid_relationship_endpoint_type.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [
+          {"id": "SYN-U1", "type": "user"},
+          {"id": "SYN-OU-1", "type": "ou"}
+        ],
+        "relationships": [
+          {
+            "id": "SYN-GPL-BAD",
+            "source_id": "SYN-U1",
+            "target_id": "SYN-OU-1",
+            "type": "gpo_link"
+          }
+        ]
+      },
+      "expected": {
+        "validation": "invalid",
+        "error_codes": ["invalid_relationship_endpoint_type"],
+        "structural_paths": null,
+        "membership_context_paths": null,
+        "security_transition_status": "not_modeled",
+        "unknowns": [
+          "gpo_link is supported only from gpo objects to ou or domain objects."
+        ],
+        "evidence_references": []
+      }
+    },
+    {
+      "id": "domain_trust_cross_domain_with_metadata",
+      "rationale": "An observed cross-domain trust with explicit direction, trust_type, and sid_filtering_enabled surfaces a domain trust review finding without implying exploitability.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [
+          {"id": "SYN-DOM-A", "type": "domain", "name": "CORP.TEST"},
+          {"id": "SYN-DOM-B", "type": "domain", "name": "PARTNER.TEST"}
+        ],
+        "relationships": [
+          {
+            "id": "SYN-TRUST-1",
+            "source_id": "SYN-DOM-A",
+            "target_id": "SYN-DOM-B",
+            "type": "domain_trust",
+            "trust_direction": "outbound",
+            "trust_type": "external",
+            "sid_filtering_enabled": true,
+            "provenance": {"source_record_id": "SYN-ROW-TR1", "source": "synthetic domain export"}
+          }
+        ]
+      },
+      "expected": {
+        "validation": "valid",
+        "warning_codes": [],
+        "structural_paths": null,
+        "membership_context_paths": null,
+        "security_transition_status": "not_modeled",
+        "unknowns": [
+          "Observed trust attributes do not prove cross-domain authentication reach or SID filtering bypassability."
+        ],
+        "evidence_references": ["SYN-TRUST-1", "SYN-ROW-TR1"]
+      }
+    },
+    {
+      "id": "domain_trust_incomplete_metadata_uncertain",
+      "rationale": "A domain_trust record omitting direction, trust_type, sid_filtering_enabled, and provenance remains valid while explicitly flagging uncertainty for every absent flag.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [
+          {"id": "SYN-DOM-A", "type": "domain", "name": "CORP.TEST"},
+          {"id": "SYN-DOM-B", "type": "domain", "name": "SUB.CORP.TEST"}
+        ],
+        "relationships": [
+          {
+            "id": "SYN-TRUST-2",
+            "source_id": "SYN-DOM-A",
+            "target_id": "SYN-DOM-B",
+            "type": "domain_trust"
+          }
+        ]
+      },
+      "expected": {
+        "validation": "valid",
+        "warning_codes": [],
+        "structural_paths": null,
+        "membership_context_paths": null,
+        "security_transition_status": "not_modeled",
+        "unknowns": [
+          "Trust direction, trust type, and SID filtering status are absent and explicitly unverified."
+        ],
+        "evidence_references": ["SYN-TRUST-2"]
+      }
+    },
+    {
+      "id": "domain_trust_disabled_no_finding",
+      "rationale": "A disabled domain trust does not produce an active trust finding and is reported explicitly in unmodeled observations.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [
+          {"id": "SYN-DOM-A", "type": "domain"},
+          {"id": "SYN-DOM-B", "type": "domain"}
+        ],
+        "relationships": [
+          {
+            "id": "SYN-TRUST-DISABLED",
+            "source_id": "SYN-DOM-A",
+            "target_id": "SYN-DOM-B",
+            "type": "domain_trust",
+            "trust_direction": "disabled"
+          }
+        ]
+      },
+      "expected": {
+        "validation": "valid",
+        "warning_codes": [],
+        "structural_paths": null,
+        "membership_context_paths": null,
+        "security_transition_status": "not_modeled",
+        "unknowns": [
+          "Disabled trust relationships remain in evidence as outside active cross-domain trust scope."
+        ],
+        "evidence_references": ["SYN-TRUST-DISABLED"]
+      }
+    },
+    {
+      "id": "domain_trust_invalid_property_scope_rejected",
+      "rationale": "Trust-specific attributes attached to a non-domain_trust relationship fail closed with invalid_property_scope.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [
+          {"id": "SYN-U1", "type": "user"},
+          {"id": "SYN-G1", "type": "group"}
+        ],
+        "relationships": [
+          {
+            "id": "SYN-REL-BAD",
+            "source_id": "SYN-U1",
+            "target_id": "SYN-G1",
+            "type": "member_of",
+            "sid_filtering_enabled": true
+          }
+        ]
+      },
+      "expected": {
+        "validation": "invalid",
+        "error_codes": ["invalid_property_scope"],
+        "structural_paths": null,
+        "membership_context_paths": null,
+        "security_transition_status": "not_modeled",
+        "unknowns": [
+          "sid_filtering_enabled is supported only on domain_trust relationships."
+        ],
+        "evidence_references": []
+      }
     }
   ]
 }

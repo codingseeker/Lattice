@@ -12,6 +12,7 @@ from typer.testing import CliRunner
 
 import lattice.cli as cli_module
 from lattice.cli import app
+from lattice.interop import ExportError, build_opengraph_export
 from lattice.sharphound import SharpHoundError, import_collection
 from lattice.workspace import WorkspaceError, atomic_write, initialize, workspace_path
 
@@ -771,3 +772,125 @@ def test_import_primary_group_sid_preserves_provenance_and_rejects_malformed(
     assert findings_doc["findings"][0]["rule_id"] == "LATTICE-AD-PRIMARY-GROUP-PRIV-001"
     assert findings_doc["findings"][0]["source_id"] == user_id
     assert findings_doc["findings"][0]["target_id"] == domain_admins
+
+
+def test_import_ous_gpos_and_domain_trusts_fail_closed_and_keep_opengraph_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    domain_a = "S-1-5-21-100-200-300"
+    domain_b = "S-1-5-21-900-800-700"
+    ou_id = "OU-11111111-1111-1111-1111-111111111111"
+    container_id = "CNT-22222222-2222-2222-2222-222222222222"
+    gpo_ou_id = "GPO-33333333-3333-3333-3333-333333333333"
+    gpo_dom_id = "GPO-44444444-4444-4444-4444-444444444444"
+    domain_admins = f"{domain_a}-512"
+
+    archive_path = tmp_path / "ou_gpo_trust.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr(
+            "20261214_gpos.json",
+            json.dumps(
+                {
+                    "meta": {"type": "gpos", "version": 6},
+                    "data": [
+                        {
+                            "ObjectIdentifier": gpo_ou_id,
+                            "ObjectType": "GPO",
+                            "Properties": {"name": "Tier0-GPO"},
+                        }
+                    ],
+                }
+            ),
+        )
+        archive.writestr(
+            "20261214_ous.json",
+            json.dumps(
+                {
+                    "meta": {"type": "ous", "version": 6},
+                    "data": [
+                        {
+                            "ObjectIdentifier": ou_id,
+                            "ObjectType": "OU",
+                            "Properties": {"name": "Tier0-OU", "blocksinheritance": True},
+                            "Links": [
+                                {"GUID": gpo_ou_id, "IsEnforced": True},
+                                # Malformed IsEnforced string + blank GUID -> 2 invalid records.
+                                {"GUID": gpo_dom_id, "IsEnforced": "yes"},
+                                {"GUID": "   ", "IsEnforced": False},
+                            ],
+                            "ChildObjects": [
+                                {"ObjectIdentifier": domain_admins, "ObjectType": "Group"},
+                                {"ObjectIdentifier": container_id, "ObjectType": "Container"},
+                                # Non-string ObjectType -> 1 invalid record.
+                                {"ObjectIdentifier": "BAD-CHILD", "ObjectType": 123},
+                            ],
+                        }
+                    ],
+                }
+            ),
+        )
+        archive.writestr(
+            "20261214_domains.json",
+            json.dumps(
+                {
+                    "meta": {"type": "domains", "version": 6},
+                    "data": [
+                        {
+                            "ObjectIdentifier": domain_a,
+                            "ObjectType": "Domain",
+                            "Properties": {"name": "CORP.TEST"},
+                            "Links": [{"GUID": gpo_dom_id, "IsEnforced": False}],
+                            "ChildObjects": [{"ObjectIdentifier": ou_id, "ObjectType": "OU"}],
+                            "Trusts": [
+                                {
+                                    "TargetDomainSid": domain_b,
+                                    "TargetDomainName": "PARTNER.TEST",
+                                    "TrustDirection": "Bidirectional",
+                                    "TrustType": "Forest",
+                                    "SidFilteringEnabled": True,
+                                },
+                                # Malformed non-str direction and non-bool filtering -> 2 invalid.
+                                {
+                                    "TargetDomainSid": "S-1-5-21-555-666-777",
+                                    "TrustDirection": 3,
+                                },
+                                {
+                                    "TargetDomainSid": "S-1-5-21-555-666-778",
+                                    "TrustDirection": "Inbound",
+                                    "SidFilteringEnabled": "true",
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ),
+        )
+
+    imported = import_collection(archive_path)
+    # Invalid: IsEnforced="yes", blank GUID, ChildObject ObjectType=123,
+    # TrustDirection=3, SidFilteringEnabled="true".
+    assert imported.metadata["invalid_records"] == 5
+    # Container child counted under unsupported_fields without breaking import.
+    assert imported.metadata["unsupported_fields"] >= 1
+    assert set(str(imported.metadata["categories"]).split(",")) == {"domains", "gpos", "ous"}
+
+    rel_types = {rel.type.value for rel in imported.dataset.relationships}
+    assert rel_types == {"gpo_link", "contains", "domain_trust"}
+
+    with pytest.raises(ExportError, match="no OpenGraph"):
+        build_opengraph_export(imported.dataset)
+
+    for key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        monkeypatch.setenv(key, str(tmp_path / key))
+    initialize()
+    runner = CliRunner()
+    assert runner.invoke(app, ["import", str(archive_path)]).exit_code == 0
+
+    inspected = json.loads(runner.invoke(app, ["--json", "inspect"]).stdout)
+    assert sorted(inspected["available_categories"]) == ["domains", "gpos", "ous"]
+    assert inspected["missing_categories"] == ["computers", "groups", "users"]
+
+    findings_doc = json.loads(runner.invoke(app, ["--json", "findings"]).stdout)
+    rules = {item["rule_id"] for item in findings_doc["findings"]}
+    assert rules == {"LATTICE-AD-GPO-LINK-SCOPE-001", "LATTICE-AD-DOMAIN-TRUST-001"}
+    assert findings_doc["finding_count"] == 3

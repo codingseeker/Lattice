@@ -38,6 +38,8 @@ from lattice.findings import (
     build_report,
     generate_acl_permission_findings,
     generate_computer_relationship_findings,
+    generate_domain_trust_findings,
+    generate_gpo_link_findings,
     generate_primary_group_findings,
     generate_privileged_findings,
     generate_unconstrained_delegation_findings,
@@ -94,9 +96,11 @@ from lattice.rules import (
     evaluate_all_extended_rights_permissions,
     evaluate_computer_relationships,
     evaluate_dcsync_permissions,
+    evaluate_domain_trusts,
     evaluate_force_change_password_permissions,
     evaluate_generic_all_permissions,
     evaluate_generic_write_permissions,
+    evaluate_gpo_link_scope,
     evaluate_membership_transitions,
     evaluate_primary_group_transitions,
     evaluate_unconstrained_delegation,
@@ -996,6 +1000,8 @@ def _workspace_rule_findings(
         + generate_acl_permission_findings(parsed.data)
         + generate_computer_relationship_findings(parsed.data)
         + generate_unconstrained_delegation_findings(parsed.data)
+        + generate_gpo_link_findings(parsed.data)
+        + generate_domain_trust_findings(parsed.data)
     )
     return root, selected, items, evaluate_unmodeled_observations(parsed.data)
 
@@ -1321,6 +1327,8 @@ def analyze(
         )
         computer_relationships = evaluate_computer_relationships(validation.data)
         unconstrained_delegation = evaluate_unconstrained_delegation(validation.data)
+        gpo_links = evaluate_gpo_link_scope(validation.data)
+        domain_trusts = evaluate_domain_trusts(validation.data)
         unmodeled = evaluate_unmodeled_observations(validation.data)
     except (AnalysisError, GraphBuildError, RuleEvaluationError) as exc:
         typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
@@ -1335,6 +1343,8 @@ def analyze(
                 permissions=permissions,
                 computer_relationships=computer_relationships,
                 unconstrained_delegation=unconstrained_delegation,
+                gpo_links=gpo_links,
+                domain_trusts=domain_trusts,
                 unmodeled=unmodeled,
             )
         )
@@ -1397,6 +1407,35 @@ def analyze(
                 f"  {property_evidence.rule.rule_id} v{property_evidence.rule.version}: "
                 f"{property_evidence.object_id}; property={property_evidence.property_name}=true. "
                 "Account use and ticket exposure are unverified."
+            )
+        )
+    typer.echo(f"Observed GPO links targeting domains or privileged OUs: {len(gpo_links)}")
+    for link_evidence in gpo_links:
+        enforced_label = (
+            "unknown" if link_evidence.enforced is None else str(link_evidence.enforced).lower()
+        )
+        typer.echo(
+            _escape_terminal_text(
+                f"  {link_evidence.rule.rule_id} v{link_evidence.rule.version}: "
+                f"{link_evidence.source_id} -gpo_link-> {link_evidence.target_id} "
+                f"(enforced={enforced_label}); evidence={link_evidence.relationship_id}. "
+                "Effective GPO application and WMI filtering are unverified."
+            )
+        )
+    typer.echo(f"Observed cross-domain trust relationships requiring review: {len(domain_trusts)}")
+    for trust_evidence in domain_trusts:
+        direction_label = trust_evidence.trust_direction or "unknown"
+        sid_filter_label = (
+            "unknown"
+            if trust_evidence.sid_filtering_enabled is None
+            else str(trust_evidence.sid_filtering_enabled).lower()
+        )
+        typer.echo(
+            _escape_terminal_text(
+                f"  {trust_evidence.rule.rule_id} v{trust_evidence.rule.version}: "
+                f"{trust_evidence.source_id} -domain_trust-> {trust_evidence.target_id} "
+                f"(direction={direction_label}, sid_filtering={sid_filter_label}); "
+                f"evidence={trust_evidence.relationship_id}. Live trust boundaries are unverified."
             )
         )
     typer.echo(

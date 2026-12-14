@@ -13,6 +13,8 @@ from lattice.analysis import AnalysisPath, AnalysisResult
 from lattice.findings import Finding
 from lattice.input import Diagnostic, ValidationResult
 from lattice.rules import (
+    DomainTrustEvidence,
+    GpoLinkEvidence,
     PermissionEvidence,
     PropertyEvidence,
     RuleEvidence,
@@ -104,6 +106,34 @@ def property_document(evidence: PropertyEvidence) -> dict[str, Any]:
     }
 
 
+def gpo_link_document(evidence: GpoLinkEvidence) -> dict[str, Any]:
+    return {
+        "rule_id": evidence.rule.rule_id,
+        "rule_version": evidence.rule.version,
+        "relationship_id": evidence.relationship_id,
+        "source_id": evidence.source_id,
+        "target_id": evidence.target_id,
+        "target_type": evidence.target_type,
+        "enforced": evidence.enforced,
+        "blocks_inheritance": evidence.blocks_inheritance,
+        "privileged_object_ids": list(evidence.privileged_object_ids),
+        "containment_relationship_ids": list(evidence.containment_relationship_ids),
+    }
+
+
+def domain_trust_document(evidence: DomainTrustEvidence) -> dict[str, Any]:
+    return {
+        "rule_id": evidence.rule.rule_id,
+        "rule_version": evidence.rule.version,
+        "relationship_id": evidence.relationship_id,
+        "source_id": evidence.source_id,
+        "target_id": evidence.target_id,
+        "trust_direction": evidence.trust_direction,
+        "trust_type": evidence.trust_type,
+        "sid_filtering_enabled": evidence.sid_filtering_enabled,
+    }
+
+
 def unmodeled_document(observation: UnmodeledObservation) -> dict[str, Any]:
     return {
         "relationship_id": observation.relationship_id,
@@ -152,6 +182,8 @@ def analysis_document(
     permissions: tuple[PermissionEvidence, ...],
     computer_relationships: tuple[PermissionEvidence, ...],
     unconstrained_delegation: tuple[PropertyEvidence, ...],
+    gpo_links: tuple[GpoLinkEvidence, ...] = (),
+    domain_trusts: tuple[DomainTrustEvidence, ...] = (),
     unmodeled: tuple[UnmodeledObservation, ...],
 ) -> dict[str, Any]:
     """Serialize the same evidence the human-readable analyze summary prints."""
@@ -167,6 +199,8 @@ def analysis_document(
         "acl_permissions": [permission_document(item) for item in permissions],
         "computer_relationships": [permission_document(item) for item in computer_relationships],
         "unconstrained_delegation": [property_document(item) for item in unconstrained_delegation],
+        "gpo_links": [gpo_link_document(item) for item in gpo_links],
+        "domain_trusts": [domain_trust_document(item) for item in domain_trusts],
         "unmodeled_observations": [unmodeled_document(item) for item in unmodeled],
         "paths": [path_document(item) for item in result.paths],
         "known_omitted_candidates": [

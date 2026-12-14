@@ -44,6 +44,74 @@ _DELEGATION_SOURCE_TYPES = {
     RelationshipType.ALLOWED_TO_DELEGATE: {"user", "computer"},
     RelationshipType.ALLOWED_TO_ACT: {"user", "group", "computer"},
 }
+_PRINCIPAL_TYPES = frozenset({"user", "group", "computer"})
+_PERMISSION_SOURCE_TYPES = frozenset({"user", "group", "computer", "domain"})
+_CONTAINS_SOURCE_TYPES = frozenset({"domain", "ou"})
+_CONTAINS_TARGET_TYPES = frozenset({"ou", "user", "group", "computer"})
+_GPO_LINK_TARGET_TYPES = frozenset({"ou", "domain"})
+
+_ENDPOINT_RULES: dict[RelationshipType, tuple[frozenset[str], frozenset[str] | None, str, str]] = {
+    RelationshipType.MEMBER_OF: (
+        _PRINCIPAL_TYPES,
+        frozenset({"group"}),
+        "member_of source must be a user, group, or computer object",
+        "member_of target must be a group object",
+    ),
+    RelationshipType.PRIMARY_GROUP: (
+        frozenset({"user", "computer"}),
+        frozenset({"group"}),
+        "primary_group source must be a user or computer object",
+        "primary_group target must be a group object",
+    ),
+    RelationshipType.CONTAINS: (
+        _CONTAINS_SOURCE_TYPES,
+        _CONTAINS_TARGET_TYPES,
+        "contains source must be a domain or ou object",
+        "contains target must be an ou, user, group, or computer object",
+    ),
+    RelationshipType.GPO_LINK: (
+        frozenset({"gpo"}),
+        _GPO_LINK_TARGET_TYPES,
+        "gpo_link source must be a gpo object",
+        "gpo_link target must be an ou or domain object",
+    ),
+    RelationshipType.DOMAIN_TRUST: (
+        frozenset({"domain"}),
+        frozenset({"domain"}),
+        "domain_trust source must be a domain object",
+        "domain_trust target must be a domain object",
+    ),
+    RelationshipType.ALLOWED_TO_DELEGATE: (
+        frozenset(_DELEGATION_SOURCE_TYPES[RelationshipType.ALLOWED_TO_DELEGATE]),
+        frozenset({"computer"}),
+        "delegation source type is not supported for this relationship",
+        "delegation relationship target must be a computer object",
+    ),
+    RelationshipType.ALLOWED_TO_ACT: (
+        frozenset(_DELEGATION_SOURCE_TYPES[RelationshipType.ALLOWED_TO_ACT]),
+        frozenset({"computer"}),
+        "delegation source type is not supported for this relationship",
+        "delegation relationship target must be a computer object",
+    ),
+    **{
+        rel_type: (
+            _PRINCIPAL_TYPES,
+            frozenset({"computer"}),
+            "computer relationship source must be a user, group, or computer object",
+            "computer relationship target must be a computer object",
+        )
+        for rel_type in _COMPUTER_RELATIONSHIP_TYPES
+    },
+    **{
+        rel_type: (
+            _PRINCIPAL_TYPES,
+            frozenset({"domain"}),
+            "replication-right source must be a user, group, or computer object",
+            "replication-right target must be a domain object",
+        )
+        for rel_type in _REPLICATION_RELATIONSHIP_TYPES
+    },
+}
 
 
 def _input_open_flags() -> int:
@@ -393,6 +461,15 @@ def _semantic_diagnostics(dataset: DirectoryDataset) -> tuple[Diagnostic, ...]:
                     "unconstrained_delegation is only supported on user or computer objects",
                 )
             )
+        if item.blocks_inheritance is not None and item.type.value != "ou":
+            errors.append(
+                Diagnostic(
+                    "invalid_property_scope",
+                    "error",
+                    f"$.objects[{index}].blocks_inheritance",
+                    "blocks_inheritance is only supported on ou objects",
+                )
+            )
 
     relationship_ids: set[str] = set()
     seen_relationships: set[tuple[str, str, str]] = set()
@@ -424,103 +501,57 @@ def _semantic_diagnostics(dataset: DirectoryDataset) -> tuple[Diagnostic, ...]:
         source_object = objects_by_id.get(relationship.source_id)
         target_object = objects_by_id.get(relationship.target_id)
         relationship_type = relationship.type
-        is_membership = relationship_type is RelationshipType.MEMBER_OF
-        is_primary_group = relationship_type is RelationshipType.PRIMARY_GROUP
-        is_computer_relationship = relationship_type in _COMPUTER_RELATIONSHIP_TYPES
-        is_replication_relationship = relationship_type in _REPLICATION_RELATIONSHIP_TYPES
-        is_delegation_relationship = relationship_type in _DELEGATION_RELATIONSHIP_TYPES
-        principal_types = {"user", "group", "computer"}
-        account_types = {"user", "computer"}
-        allowed_source_types = _DELEGATION_SOURCE_TYPES.get(relationship_type, principal_types)
-        if source_object is not None and (
-            source_object.type.value not in account_types
-            if is_primary_group
-            else source_object.type.value not in principal_types
-            if is_membership or is_computer_relationship or is_replication_relationship
-            else source_object.type.value not in allowed_source_types
-            if is_delegation_relationship
-            else source_object.type.value not in {*principal_types, "domain"}
-        ):
+        if relationship.enforced is not None and relationship_type is not RelationshipType.GPO_LINK:
+            errors.append(
+                Diagnostic(
+                    "invalid_property_scope",
+                    "error",
+                    f"{base}.enforced",
+                    "enforced is only supported on gpo_link relationships",
+                )
+            )
+        for field_name in ("trust_direction", "trust_type", "sid_filtering_enabled"):
+            if (
+                getattr(relationship, field_name) is not None
+                and relationship_type is not RelationshipType.DOMAIN_TRUST
+            ):
+                errors.append(
+                    Diagnostic(
+                        "invalid_property_scope",
+                        "error",
+                        f"{base}.{field_name}",
+                        f"{field_name} is only supported on domain_trust relationships",
+                    )
+                )
+        allowed_sources, allowed_targets, source_msg, target_msg = _ENDPOINT_RULES.get(
+            relationship_type,
+            (
+                _PERMISSION_SOURCE_TYPES,
+                None,
+                "permission source must be a supported principal object",
+                "",
+            ),
+        )
+        if source_object is not None and source_object.type.value not in allowed_sources:
             errors.append(
                 Diagnostic(
                     "invalid_relationship_endpoint_type",
                     "error",
                     f"{base}.source_id",
-                    (
-                        "primary_group source must be a user or computer object"
-                        if is_primary_group
-                        else "member_of source must be a user, group, or computer object"
-                        if is_membership
-                        else (
-                            "computer relationship source must be a user, group, or computer object"
-                            if is_computer_relationship
-                            else (
-                                "replication-right source must be a user, group, or computer object"
-                                if is_replication_relationship
-                                else (
-                                    "delegation source type is not supported for this relationship"
-                                    if is_delegation_relationship
-                                    else "permission source must be a supported principal object"
-                                )
-                            )
-                        )
-                    ),
+                    source_msg,
                 )
             )
         if (
-            (is_membership or is_primary_group)
+            allowed_targets is not None
             and target_object is not None
-            and target_object.type.value != "group"
+            and target_object.type.value not in allowed_targets
         ):
             errors.append(
                 Diagnostic(
                     "invalid_relationship_endpoint_type",
                     "error",
                     f"{base}.target_id",
-                    (
-                        "primary_group target must be a group object"
-                        if is_primary_group
-                        else "member_of target must be a group object"
-                    ),
-                )
-            )
-        if (
-            is_computer_relationship
-            and target_object is not None
-            and target_object.type.value != "computer"
-        ):
-            errors.append(
-                Diagnostic(
-                    "invalid_relationship_endpoint_type",
-                    "error",
-                    f"{base}.target_id",
-                    "computer relationship target must be a computer object",
-                )
-            )
-        if (
-            is_replication_relationship
-            and target_object is not None
-            and target_object.type.value != "domain"
-        ):
-            errors.append(
-                Diagnostic(
-                    "invalid_relationship_endpoint_type",
-                    "error",
-                    f"{base}.target_id",
-                    "replication-right target must be a domain object",
-                )
-            )
-        if (
-            is_delegation_relationship
-            and target_object is not None
-            and target_object.type.value != "computer"
-        ):
-            errors.append(
-                Diagnostic(
-                    "invalid_relationship_endpoint_type",
-                    "error",
-                    f"{base}.target_id",
-                    "delegation relationship target must be a computer object",
+                    target_msg,
                 )
             )
         key = (relationship.source_id, relationship.target_id, relationship.type.value)

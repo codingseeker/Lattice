@@ -25,8 +25,34 @@ MAX_ARCHIVE_ENTRIES = 2048
 MAX_ARCHIVE_RATIO = 200
 MAX_JSON_DEPTH = 128
 MAX_RECORDS_PER_CATEGORY = 100_000
-_KIND = {"users": "user", "groups": "group", "computers": "computer", "domains": "domain"}
-_KIND_ALIASES = {value: value for value in _KIND.values()}
+_KIND = {
+    "users": "user",
+    "groups": "group",
+    "computers": "computer",
+    "domains": "domain",
+    "ous": "ou",
+    "gpos": "gpo",
+}
+_ACL_PRINCIPAL_KINDS = frozenset({"user", "group", "computer", "domain"})
+_CONTAINS_CHILD_KINDS = frozenset({"ou", "user", "group", "computer"})
+_TRUST_DIRECTIONS = {
+    "inbound": "inbound",
+    "outbound": "outbound",
+    "bidirectional": "bidirectional",
+    "disabled": "disabled",
+}
+_TRUST_TYPES = {
+    "parentchild": "parent_child",
+    "parent_child": "parent_child",
+    "crosslink": "cross_link",
+    "cross_link": "cross_link",
+    "forest": "forest",
+    "external": "external",
+    "treeroot": "tree_root",
+    "tree_root": "tree_root",
+    "mit": "mit",
+    "unknown": "unknown",
+}
 _ACL_RIGHTS = {
     "genericall": "generic_all",
     "genericwrite": "generic_write",
@@ -58,6 +84,9 @@ _MODELED_RECORD_FIELDS = {
     "PrimaryGroupSID",
     "Properties",
     "Members",
+    "Links",
+    "ChildObjects",
+    "Trusts",
     "Aces",
     *_COMPUTER_RELATIONSHIPS,
     *_DELEGATION_RELATIONSHIPS,
@@ -73,6 +102,14 @@ def _is_valid_identifier(value: object) -> TypeGuard[str]:
             ord(character) < 0x20 or ord(character) == 0x7F or 0xD800 <= ord(character) <= 0xDFFF
             for character in value
         )
+    )
+
+
+def _is_valid_display_text(value: object) -> TypeGuard[str]:
+    return (
+        isinstance(value, str)
+        and len(value) <= 1024
+        and not any(0xD800 <= ord(character) <= 0xDFFF for character in value)
     )
 
 
@@ -285,6 +322,250 @@ def _single_snapshot_time(timestamps: set[str]) -> str | None:
     return value
 
 
+def _collect_gpo_links(
+    record: dict[str, Any],
+    *,
+    object_id: str,
+    kind: str,
+    category: str,
+    objects: dict[str, dict[str, Any]],
+    scope_relationships: dict[tuple[str, str, str], dict[str, Any]],
+    conflicting_gpo_links: set[tuple[str, str]],
+) -> int:
+    if "Links" not in record:
+        return 0
+    raw_links = record["Links"]
+    if raw_links is None:
+        return 0
+    if not isinstance(raw_links, list):
+        return 1
+    if kind not in {"ou", "domain"}:
+        return len(raw_links) or 1
+    invalid = 0
+    for link_index, link in enumerate(raw_links):
+        if not isinstance(link, dict):
+            invalid += 1
+            continue
+        gpo_id = link.get("GUID", link.get("ObjectIdentifier", link.get("ObjectId")))
+        enforced = link.get("IsEnforced")
+        if enforced is not None and not isinstance(enforced, bool):
+            invalid += 1
+            continue
+        if not _is_valid_identifier(gpo_id) or gpo_id == object_id:
+            invalid += 1
+            continue
+        existing_gpo = objects.get(gpo_id)
+        if existing_gpo is not None and existing_gpo["type"] != "gpo":
+            invalid += 1
+            continue
+        objects.setdefault(gpo_id, {"id": gpo_id, "type": "gpo"})
+        key = (gpo_id, object_id, "gpo_link")
+        pair = (gpo_id, object_id)
+        existing_rel = scope_relationships.get(key)
+        if existing_rel is not None:
+            if existing_rel.get("enforced") != enforced:
+                conflicting_gpo_links.add(pair)
+                scope_relationships.pop(key, None)
+                invalid += 1
+            continue
+        if pair in conflicting_gpo_links:
+            invalid += 1
+            continue
+        evidence_hash = hashlib.sha256(f"gpo_link\0{gpo_id}\0{object_id}".encode()).hexdigest()[:16]
+        scope_relationships[key] = {
+            "id": f"sh-gpo-link-{evidence_hash}",
+            "source_id": gpo_id,
+            "target_id": object_id,
+            "type": "gpo_link",
+            **({"enforced": enforced} if enforced is not None else {}),
+            "provenance": {
+                "source_record_id": f"sh-links-{evidence_hash}",
+                "source": f"SharpHound {category} Links[{link_index}]",
+            },
+        }
+    return invalid
+
+
+def _collect_child_objects(
+    record: dict[str, Any],
+    *,
+    object_id: str,
+    kind: str,
+    category: str,
+    objects: dict[str, dict[str, Any]],
+    scope_relationships: dict[tuple[str, str, str], dict[str, Any]],
+) -> tuple[int, int]:
+    if "ChildObjects" not in record:
+        return 0, 0
+    raw_children = record["ChildObjects"]
+    if raw_children is None:
+        return 0, 0
+    if not isinstance(raw_children, list):
+        return 1, 0
+    if kind not in {"ou", "domain"}:
+        return (len(raw_children) or 1), 0
+    invalid = 0
+    unsupported = 0
+    for child_index, child in enumerate(raw_children):
+        if not isinstance(child, dict):
+            invalid += 1
+            continue
+        child_id = child.get("ObjectIdentifier", child.get("ObjectId", child.get("MemberId")))
+        raw_child_type = child.get("ObjectType", child.get("MemberType"))
+        if (
+            not _is_valid_identifier(child_id)
+            or child_id == object_id
+            or not isinstance(raw_child_type, str)
+            or not raw_child_type
+            or raw_child_type != raw_child_type.strip()
+        ):
+            invalid += 1
+            continue
+        child_kind = raw_child_type.lower()
+        if child_kind == "container":
+            unsupported += 1
+            continue
+        if child_kind not in _CONTAINS_CHILD_KINDS:
+            invalid += 1
+            continue
+        existing_child = objects.get(child_id)
+        if existing_child is not None and existing_child["type"] != child_kind:
+            invalid += 1
+            continue
+        objects.setdefault(child_id, {"id": child_id, "type": child_kind})
+        key = (object_id, child_id, "contains")
+        evidence_hash = hashlib.sha256(f"contains\0{object_id}\0{child_id}".encode()).hexdigest()[
+            :16
+        ]
+        scope_relationships.setdefault(
+            key,
+            {
+                "id": f"sh-contains-{evidence_hash}",
+                "source_id": object_id,
+                "target_id": child_id,
+                "type": "contains",
+                "provenance": {
+                    "source_record_id": f"sh-childobjects-{evidence_hash}",
+                    "source": f"SharpHound {category} ChildObjects[{child_index}]",
+                },
+            },
+        )
+    return invalid, unsupported
+
+
+def _collect_domain_trusts(
+    record: dict[str, Any],
+    *,
+    object_id: str,
+    kind: str,
+    category: str,
+    objects: dict[str, dict[str, Any]],
+    scope_relationships: dict[tuple[str, str, str], dict[str, Any]],
+    conflicting_trusts: set[tuple[str, str]],
+) -> int:
+    if "Trusts" not in record:
+        return 0
+    raw_trusts = record["Trusts"]
+    if raw_trusts is None:
+        return 0
+    if not isinstance(raw_trusts, list):
+        return 1
+    if kind != "domain":
+        return len(raw_trusts) or 1
+    invalid = 0
+    for trust_index, trust in enumerate(raw_trusts):
+        if not isinstance(trust, dict):
+            invalid += 1
+            continue
+        target_domain_id = trust.get(
+            "TargetDomainSid", trust.get("ObjectIdentifier", trust.get("ObjectId"))
+        )
+        if not _is_valid_identifier(target_domain_id) or target_domain_id == object_id:
+            invalid += 1
+            continue
+        raw_name = trust.get("TargetDomainName")
+        target_name: str | None = None
+        if raw_name is not None:
+            if not _is_valid_display_text(raw_name) or not raw_name.strip():
+                invalid += 1
+                continue
+            target_name = raw_name
+        raw_dir = trust.get("TrustDirection")
+        trust_direction: str | None = None
+        if raw_dir is not None:
+            if not isinstance(raw_dir, str) or raw_dir.lower() not in _TRUST_DIRECTIONS:
+                invalid += 1
+                continue
+            trust_direction = _TRUST_DIRECTIONS[raw_dir.lower()]
+        raw_type = trust.get("TrustType")
+        trust_type: str | None = None
+        if raw_type is not None:
+            if not isinstance(raw_type, str) or raw_type.lower() not in _TRUST_TYPES:
+                invalid += 1
+                continue
+            trust_type = _TRUST_TYPES[raw_type.lower()]
+        raw_filtering = trust.get("SidFilteringEnabled")
+        sid_filtering_enabled: bool | None = None
+        if raw_filtering is not None:
+            if not isinstance(raw_filtering, bool):
+                invalid += 1
+                continue
+            sid_filtering_enabled = raw_filtering
+        existing_domain = objects.get(target_domain_id)
+        if existing_domain is not None and existing_domain["type"] != "domain":
+            invalid += 1
+            continue
+        if existing_domain is None:
+            objects[target_domain_id] = {
+                "id": target_domain_id,
+                "type": "domain",
+                **({"name": target_name} if target_name else {}),
+            }
+        elif target_name is not None:
+            existing_domain.setdefault("name", target_name)
+        key = (object_id, target_domain_id, "domain_trust")
+        pair = (object_id, target_domain_id)
+        candidate: dict[str, Any] = {
+            **({"trust_direction": trust_direction} if trust_direction is not None else {}),
+            **({"trust_type": trust_type} if trust_type is not None else {}),
+            **(
+                {"sid_filtering_enabled": sid_filtering_enabled}
+                if sid_filtering_enabled is not None
+                else {}
+            ),
+        }
+        existing_rel = scope_relationships.get(key)
+        if existing_rel is not None:
+            existing_attrs = {
+                k: existing_rel[k]
+                for k in ("trust_direction", "trust_type", "sid_filtering_enabled")
+                if k in existing_rel
+            }
+            if existing_attrs != candidate:
+                conflicting_trusts.add(pair)
+                scope_relationships.pop(key, None)
+                invalid += 1
+            continue
+        if pair in conflicting_trusts:
+            invalid += 1
+            continue
+        evidence_hash = hashlib.sha256(
+            f"domain_trust\0{object_id}\0{target_domain_id}".encode()
+        ).hexdigest()[:16]
+        scope_relationships[key] = {
+            "id": f"sh-domain-trust-{evidence_hash}",
+            "source_id": object_id,
+            "target_id": target_domain_id,
+            "type": "domain_trust",
+            **candidate,
+            "provenance": {
+                "source_record_id": f"sh-trusts-{evidence_hash}",
+                "source": f"SharpHound {category} Trusts[{trust_index}]",
+            },
+        }
+    return invalid
+
+
 def import_collection(source: str | Path) -> ImportedCollection:
     """Normalize supported per-category SharpHound files to the Lattice 1.0 model.
 
@@ -303,6 +584,9 @@ def import_collection(source: str | Path) -> ImportedCollection:
     conflicting_primary_groups: set[str] = set()
     permission_relationships: list[dict[str, Any]] = []
     computer_relationships: dict[tuple[str, str, str], dict[str, Any]] = {}
+    scope_relationships: dict[tuple[str, str, str], dict[str, Any]] = {}
+    conflicting_gpo_links: set[tuple[str, str]] = set()
+    conflicting_trusts: set[tuple[str, str]] = set()
     versions: set[int] = set()
     timestamps: set[str] = set()
     categories: set[str] = set()
@@ -344,17 +628,26 @@ def import_collection(source: str | Path) -> ImportedCollection:
             unsupported_fields += len(record.keys() - _MODELED_RECORD_FIELDS)
             properties = record.get("Properties")
             unconstrained_delegation = None
+            blocks_inheritance = None
             if properties is not None and not isinstance(properties, dict):
                 # A malformed optional block must not crash import or be treated
                 # as an empty block without a data-quality count.
                 invalid += 1
                 properties = None
             if isinstance(properties, dict):
-                unsupported_fields += len(properties.keys() - {"name", "unconstraineddelegation"})
+                unsupported_fields += len(
+                    properties.keys() - {"name", "unconstraineddelegation", "blocksinheritance"}
+                )
                 candidate = properties.get("unconstraineddelegation")
                 if candidate is not None:
                     if isinstance(candidate, bool) and kind in {"user", "computer"}:
                         unconstrained_delegation = candidate
+                    else:
+                        invalid += 1
+                blocks_candidate = properties.get("blocksinheritance")
+                if blocks_candidate is not None:
+                    if isinstance(blocks_candidate, bool) and kind == "ou":
+                        blocks_inheritance = blocks_candidate
                     else:
                         invalid += 1
             object_id = record.get("ObjectIdentifier", record.get("ObjectId"))
@@ -392,6 +685,11 @@ def import_collection(source: str | Path) -> ImportedCollection:
                     if unconstrained_delegation is not None
                     else {}
                 ),
+                **(
+                    {"blocks_inheritance": blocks_inheritance}
+                    if blocks_inheritance is not None
+                    else {}
+                ),
             }
             existing_object = objects.get(object_id)
             if existing_object is None:
@@ -411,6 +709,15 @@ def import_collection(source: str | Path) -> ImportedCollection:
                     invalid += 1
                 elif unconstrained_delegation is not None:
                     existing_object["unconstrained_delegation"] = unconstrained_delegation
+                previous_blocks = existing_object.get("blocks_inheritance")
+                if (
+                    blocks_inheritance is not None
+                    and previous_blocks is not None
+                    and previous_blocks != blocks_inheritance
+                ):
+                    invalid += 1
+                elif blocks_inheritance is not None:
+                    existing_object["blocks_inheritance"] = blocks_inheritance
                 if display_name is not None:
                     existing_object.setdefault("name", display_name)
             if "PrimaryGroupSID" in record and record["PrimaryGroupSID"] is not None:
@@ -445,8 +752,8 @@ def import_collection(source: str | Path) -> ImportedCollection:
                     member_kind = member.get("ObjectType", member.get("MemberType"))
                     if isinstance(member_kind, str):
                         member_kind = member_kind.lower()
-                    if _is_valid_identifier(member_id) and member_kind in _KIND_ALIASES:
-                        memberships.add((str(member_id), object_id, _KIND_ALIASES[member_kind]))
+                    if _is_valid_identifier(member_id) and member_kind in _ACL_PRINCIPAL_KINDS:
+                        memberships.add((str(member_id), object_id, member_kind))
                     else:
                         invalid += 1
             if kind == "computer":
@@ -492,7 +799,7 @@ def import_collection(source: str | Path) -> ImportedCollection:
                         )
                         if (
                             not _is_valid_identifier(related_id)
-                            or related_kind not in _KIND_ALIASES
+                            or related_kind not in _ACL_PRINCIPAL_KINDS
                         ):
                             invalid += 1
                             continue
@@ -500,7 +807,7 @@ def import_collection(source: str | Path) -> ImportedCollection:
                         if reported_computer is not None and reported_computer != object_id:
                             invalid += 1
                             continue
-                        principal_kind = _KIND_ALIASES[related_kind]
+                        principal_kind = related_kind
                         existing_principal = objects.get(related_id)
                         if (
                             existing_principal is not None
@@ -550,7 +857,10 @@ def import_collection(source: str | Path) -> ImportedCollection:
                     related_id = related.get("ObjectIdentifier", related.get("ObjectId"))
                     related_kind = related.get("ObjectType")
                     related_kind = related_kind.lower() if isinstance(related_kind, str) else None
-                    if not _is_valid_identifier(related_id) or related_kind not in _KIND_ALIASES:
+                    if (
+                        not _is_valid_identifier(related_id)
+                        or related_kind not in _ACL_PRINCIPAL_KINDS
+                    ):
                         invalid += 1
                         continue
                     if field == "AllowedToDelegate" and related_kind != "computer":
@@ -598,6 +908,34 @@ def import_collection(source: str | Path) -> ImportedCollection:
                             },
                         },
                     )
+            invalid += _collect_gpo_links(
+                record,
+                object_id=object_id,
+                kind=kind,
+                category=category,
+                objects=objects,
+                scope_relationships=scope_relationships,
+                conflicting_gpo_links=conflicting_gpo_links,
+            )
+            child_invalid, child_unsupported = _collect_child_objects(
+                record,
+                object_id=object_id,
+                kind=kind,
+                category=category,
+                objects=objects,
+                scope_relationships=scope_relationships,
+            )
+            invalid += child_invalid
+            unsupported_fields += child_unsupported
+            invalid += _collect_domain_trusts(
+                record,
+                object_id=object_id,
+                kind=kind,
+                category=category,
+                objects=objects,
+                scope_relationships=scope_relationships,
+                conflicting_trusts=conflicting_trusts,
+            )
             raw_aces = record.get("Aces", [])
             aces = [] if raw_aces is None else raw_aces
             if not isinstance(aces, list):
@@ -616,11 +954,11 @@ def import_collection(source: str | Path) -> ImportedCollection:
                 if (
                     not _is_valid_identifier(ace_principal_id)
                     or not isinstance(principal_type, str)
-                    or principal_type.casefold() not in _KIND_ALIASES
+                    or principal_type.casefold() not in _ACL_PRINCIPAL_KINDS
                 ):
                     invalid += 1
                     continue
-                principal_kind = _KIND_ALIASES[principal_type.casefold()]
+                principal_kind = principal_type.casefold()
                 principal_id = ace_principal_id
                 existing_principal = objects.get(principal_id)
                 if existing_principal is not None and existing_principal["type"] != principal_kind:
@@ -688,6 +1026,7 @@ def import_collection(source: str | Path) -> ImportedCollection:
     relations.extend(primary_group_relationships)
     relations.extend(permission_relationships)
     relations.extend(computer_relationships.values())
+    relations.extend(scope_relationships.values())
     if len(versions) > 1:
         raise SharpHoundError("collection files contain inconsistent format versions")
     version = next(iter(versions), 0)

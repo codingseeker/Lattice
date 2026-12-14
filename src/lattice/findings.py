@@ -20,9 +20,11 @@ from lattice.rules import (
     evaluate_all_extended_rights_permissions,
     evaluate_computer_relationships,
     evaluate_dcsync_permissions,
+    evaluate_domain_trusts,
     evaluate_force_change_password_permissions,
     evaluate_generic_all_permissions,
     evaluate_generic_write_permissions,
+    evaluate_gpo_link_scope,
     evaluate_membership_transitions,
     evaluate_primary_group_transitions,
     evaluate_unconstrained_delegation,
@@ -44,6 +46,8 @@ class FindingCategory(StrEnum):
     ACL_PERMISSION_REVIEW = "acl_permission_review"
     COMPUTER_RELATIONSHIP_REVIEW = "computer_relationship_review"
     DELEGATION_REVIEW = "delegation_review"
+    GPO_SCOPE_REVIEW = "gpo_scope_review"
+    DOMAIN_TRUST_REVIEW = "domain_trust_review"
 
 
 class Severity(StrEnum):
@@ -67,6 +71,7 @@ class ObjectEvidence(ReportModel):
     object_type: str
     name: str | None = None
     unconstrained_delegation: bool | None = None
+    blocks_inheritance: bool | None = None
 
 
 class RelationshipEvidence(ReportModel):
@@ -463,6 +468,8 @@ def generate_findings(dataset: DirectoryDataset, result: AnalysisResult) -> list
     findings.extend(generate_acl_permission_findings(dataset))
     findings.extend(generate_computer_relationship_findings(dataset))
     findings.extend(generate_unconstrained_delegation_findings(dataset))
+    findings.extend(generate_gpo_link_findings(dataset))
+    findings.extend(generate_domain_trust_findings(dataset))
     return sorted(findings, key=lambda item: item.finding_id)
 
 
@@ -571,6 +578,316 @@ def generate_unconstrained_delegation_findings(dataset: DirectoryDataset) -> lis
                         operational_risks=(
                             "Changing delegation can disrupt services that depend on Kerberos "
                             "delegation; confirm dependencies first."
+                        ),
+                    )
+                ],
+                limitations=list(evidence.rule.limitations),
+            )
+        )
+    return sorted(findings, key=lambda item: item.finding_id)
+
+
+def _object_evidence(item: Any) -> ObjectEvidence:
+    return ObjectEvidence(
+        object_id=item.id,
+        object_type=item.type.value,
+        name=item.name,
+        unconstrained_delegation=item.unconstrained_delegation,
+        blocks_inheritance=item.blocks_inheritance,
+    )
+
+
+def _relationship_evidence(edge: Any) -> RelationshipEvidence:
+    return RelationshipEvidence(
+        relationship_id=edge.id,
+        source_id=edge.source_id,
+        target_id=edge.target_id,
+        relationship_type=edge.type.value,
+        provenance=(
+            edge.provenance.model_dump(mode="json", exclude_none=True) if edge.provenance else None
+        ),
+    )
+
+
+def generate_gpo_link_findings(dataset: DirectoryDataset) -> list[Finding]:
+    """Generate qualified structural scope findings for GPO links to domains/privileged OUs."""
+    objects = {item.id: item for item in dataset.objects}
+    relationships = {item.id: item for item in dataset.relationships}
+    try:
+        evidence_items = evaluate_gpo_link_scope(dataset)
+    except RuleEvaluationError as exc:
+        raise FindingGenerationError("GPO link scope analysis was truncated") from exc
+    findings: list[Finding] = []
+    for evidence in evidence_items:
+        edge = relationships[evidence.relationship_id]
+        source, target = objects[evidence.source_id], objects[evidence.target_id]
+        enforced_text = (
+            "unknown (absent in export)"
+            if evidence.enforced is None
+            else str(evidence.enforced).lower()
+        )
+        blocks_text = (
+            "unknown (absent in export)"
+            if evidence.blocks_inheritance is None
+            else str(evidence.blocks_inheritance).lower()
+        )
+        canonical = json.dumps(
+            {
+                "rule_id": evidence.rule.rule_id,
+                "rule_version": evidence.rule.version,
+                "relationship_id": evidence.relationship_id,
+                "enforced": evidence.enforced,
+                "blocks_inheritance": evidence.blocks_inheritance,
+                "containment_relationship_ids": evidence.containment_relationship_ids,
+                "privileged_object_ids": evidence.privileged_object_ids,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        observed: list[ObjectEvidence] = [_object_evidence(source), _object_evidence(target)]
+        seen_observed = {source.id, target.id}
+        for object_id in evidence.privileged_object_ids[:32]:
+            if object_id not in seen_observed and object_id in objects:
+                observed.append(_object_evidence(objects[object_id]))
+                seen_observed.add(object_id)
+        assumptions = [
+            (
+                f"Observed gpo_link {edge.id} has enforced={enforced_text}; "
+                "effective GPO precedence has not been evaluated."
+            )
+        ]
+        unverified = list(evidence.rule.prerequisites)
+        if evidence.enforced is None:
+            unverified.append(
+                "The gpo_link enforced flag is absent in the import; link enforcement is unknown."
+            )
+        if evidence.target_type == "ou":
+            assumptions.append(
+                f"Target OU {target.id} blocks_inheritance={blocks_text}; "
+                "GPO inheritance blocking and RSOP precedence remain unverified."
+            )
+            if evidence.blocks_inheritance is None:
+                unverified.append(
+                    "Target OU blocks_inheritance is absent in the import; inheritance blocking is "
+                    "unknown."
+                )
+        if evidence.containment_relationship_ids:
+            listed_priv = ", ".join(evidence.privileged_object_ids[:10])
+            if len(evidence.privileged_object_ids) > 10:
+                listed_priv += f" (+{len(evidence.privileged_object_ids) - 10} more)"
+            listed_contains = ", ".join(evidence.containment_relationship_ids[:10])
+            if len(evidence.containment_relationship_ids) > 10:
+                listed_contains += f" (+{len(evidence.containment_relationship_ids) - 10} more)"
+            assumptions.append(
+                f"OU containment records ({listed_contains}) link {target.id} to recognized "
+                f"privileged object(s): {listed_priv}."
+            )
+        inheritance_note = (
+            f", target blocks_inheritance={blocks_text}" if evidence.target_type == "ou" else ""
+        )
+        priv_summary = (
+            f"domain {target.id}"
+            if evidence.target_type == "domain" and evidence.privileged_object_ids == (target.id,)
+            else f"{len(evidence.privileged_object_ids)} contained privileged object(s)"
+        )
+        findings.append(
+            Finding(
+                finding_id="LAT-" + hashlib.sha256(canonical).hexdigest()[:16],
+                rule_id=evidence.rule.rule_id,
+                rule_version=evidence.rule.version,
+                category=FindingCategory.GPO_SCOPE_REVIEW,
+                title=(
+                    "GPO link targeting privileged "
+                    f"{'domain' if evidence.target_type == 'domain' else 'OU'}"
+                ),
+                explanation=(
+                    f"Observed gpo_link {edge.id} links GPO {source.id} to {target.type.value} "
+                    f"{target.id} (enforced={enforced_text}{inheritance_note}) covering "
+                    f"{priv_summary}. GPO link presence does not prove effective GPO "
+                    "application, WMI filter match, security filtering scope, or exploitability."
+                ),
+                source_id=source.id,
+                target_id=target.id,
+                observed_objects=observed,
+                supporting_paths=[
+                    PathEvidence(
+                        source_id=source.id,
+                        target_id=target.id,
+                        object_ids=[source.id, target.id],
+                        relationships=[_relationship_evidence(edge)],
+                        length=1,
+                        mode=AnalysisMode.STRUCTURAL,
+                        assumptions=list(assumptions),
+                    )
+                ],
+                relationship_type_signature=(
+                    ["contains", "gpo_link"]
+                    if evidence.containment_relationship_ids
+                    else ["gpo_link"]
+                ),
+                analysis_mode=AnalysisMode.STRUCTURAL,
+                assumptions=assumptions,
+                unverified_conditions=unverified,
+                severity=Severity.UNASSESSED,
+                severity_rationale=(
+                    "Impact depends on GPO settings, GPO ACLs, link state, security filtering, "
+                    "and WMI filters, none of which are evaluated from link records."
+                ),
+                confidence=Confidence.LIMITED,
+                confidence_rationale=(
+                    "A gpo_link record (and OU containment where applicable) is present, but "
+                    "effective policy application remains unverified."
+                ),
+                priority=Priority.CONTEXT_REQUIRED,
+                priority_rationale=(
+                    "Review authoritative GPO permissions, link state, security filtering, and "
+                    "RSOP before prioritizing changes."
+                ),
+                recommendations=[
+                    RemediationRecommendation(
+                        action=(
+                            "Verify the GPO's ACLs, link enabled state, WMI/security filters, and "
+                            "settings before modifying the GPO link."
+                        ),
+                        why=(
+                            "A GPO linked over a domain or privileged OU can affect privileged "
+                            "identities or machines only when effectively applied and writable."
+                        ),
+                        inspect_before_change=(
+                            "Check authoritative GPO DACL ownership, gpLink options, enforced "
+                            "status, blocksInheritance flags, security filtering, and WMI filters."
+                        ),
+                        verification=(
+                            "Collect a fresh export and verify Resultant Set of Policy (RSoP) "
+                            "through an authorized directory review after any approved change."
+                        ),
+                        operational_risks=(
+                            "Unlinking or modifying domain/OU GPOs can remove security baselines "
+                            "or disrupt tier-0 systems; confirm policy intent first."
+                        ),
+                    )
+                ],
+                limitations=list(evidence.rule.limitations),
+            )
+        )
+    return sorted(findings, key=lambda item: item.finding_id)
+
+
+def generate_domain_trust_findings(dataset: DirectoryDataset) -> list[Finding]:
+    """Generate qualified review findings for observed cross-domain trust records."""
+    objects = {item.id: item for item in dataset.objects}
+    relationships = {item.id: item for item in dataset.relationships}
+    findings: list[Finding] = []
+    for evidence in evaluate_domain_trusts(dataset):
+        edge = relationships[evidence.relationship_id]
+        source, target = objects[evidence.source_id], objects[evidence.target_id]
+        direction_text = evidence.trust_direction or "unknown (absent in export)"
+        trust_type_text = evidence.trust_type or "unknown (absent in export)"
+        sid_filtering_text = (
+            "unknown (absent in export)"
+            if evidence.sid_filtering_enabled is None
+            else ("enabled" if evidence.sid_filtering_enabled else "disabled")
+        )
+        canonical = json.dumps(
+            {
+                "rule_id": evidence.rule.rule_id,
+                "rule_version": evidence.rule.version,
+                "relationship_id": evidence.relationship_id,
+                "trust_direction": evidence.trust_direction,
+                "trust_type": evidence.trust_type,
+                "sid_filtering_enabled": evidence.sid_filtering_enabled,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        assumptions = [
+            f"Reported trust direction is {direction_text}.",
+            f"Reported trust type is {trust_type_text}.",
+            f"Reported SID filtering status is {sid_filtering_text}.",
+        ]
+        unverified = list(evidence.rule.prerequisites)
+        if evidence.trust_direction is None:
+            unverified.append(
+                "Trust direction is absent in the import; authentication flow direction is unknown."
+            )
+        if evidence.trust_type is None:
+            unverified.append(
+                "Trust type is absent in the import; intra-forest versus external boundary "
+                "semantics are unknown."
+            )
+        if evidence.sid_filtering_enabled is None:
+            unverified.append(
+                "SID filtering status (sid_filtering_enabled) is absent in the import; SID "
+                "quarantine posture is unknown."
+            )
+        findings.append(
+            Finding(
+                finding_id="LAT-" + hashlib.sha256(canonical).hexdigest()[:16],
+                rule_id=evidence.rule.rule_id,
+                rule_version=evidence.rule.version,
+                category=FindingCategory.DOMAIN_TRUST_REVIEW,
+                title=evidence.rule.title,
+                explanation=(
+                    f"Observed domain_trust {edge.id} from {source.id} to {target.id} "
+                    f"(direction={direction_text}, trust_type={trust_type_text}, "
+                    f"sid_filtering={sid_filtering_text}). Domain trust metadata does not prove "
+                    "cross-domain authentication reach, SID history abuse, selective-"
+                    "authentication bypass, or exploitability."
+                ),
+                source_id=source.id,
+                target_id=target.id,
+                observed_objects=[_object_evidence(source), _object_evidence(target)],
+                supporting_paths=[
+                    PathEvidence(
+                        source_id=source.id,
+                        target_id=target.id,
+                        object_ids=[source.id, target.id],
+                        relationships=[_relationship_evidence(edge)],
+                        length=1,
+                        mode=AnalysisMode.STRUCTURAL,
+                        assumptions=list(assumptions),
+                    )
+                ],
+                relationship_type_signature=["domain_trust"],
+                analysis_mode=AnalysisMode.STRUCTURAL,
+                assumptions=assumptions,
+                unverified_conditions=unverified,
+                severity=Severity.UNASSESSED,
+                severity_rationale=(
+                    "Cross-domain exposure depends on trust configuration, SID filtering, "
+                    "selective authentication, and foreign group grants not verified offline."
+                ),
+                confidence=Confidence.LIMITED,
+                confidence_rationale=(
+                    "A domain_trust record is present, while omitted metadata or live directory "
+                    "enforcement state leaves effective trust boundaries unverified."
+                ),
+                priority=Priority.CONTEXT_REQUIRED,
+                priority_rationale=(
+                    "Validate trust direction, SID filtering/quarantine flags, and foreign "
+                    "principal memberships before assigning urgency."
+                ),
+                recommendations=[
+                    RemediationRecommendation(
+                        action=(
+                            "Review the cross-domain trust configuration, SID filtering posture, "
+                            "and selective authentication settings with domain administrators."
+                        ),
+                        why=(
+                            "Trusts define cross-domain authentication boundaries; missing SID "
+                            "filtering or broad forest trusts require explicit operational review."
+                        ),
+                        inspect_before_change=(
+                            "Verify netdom/AD trust attributes (TrustDirection, TrustType, "
+                            "TrustAttributes, SID filtering, TGT delegation, selective auth)."
+                        ),
+                        verification=(
+                            "Collect a fresh directory export and re-verify trust attributes "
+                            "after any approved trust modification."
+                        ),
+                        operational_risks=(
+                            "Modifying or deleting domain trusts can break cross-domain sign-in "
+                            "and application access; confirm dependencies before changes."
                         ),
                     )
                 ],

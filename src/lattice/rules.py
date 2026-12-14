@@ -61,6 +61,30 @@ class PropertyEvidence:
 
 
 @dataclass(frozen=True, slots=True)
+class GpoLinkEvidence:
+    rule: SecurityRule
+    relationship_id: str
+    source_id: str
+    target_id: str
+    target_type: str
+    enforced: bool | None
+    blocks_inheritance: bool | None
+    privileged_object_ids: tuple[str, ...]
+    containment_relationship_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DomainTrustEvidence:
+    rule: SecurityRule
+    relationship_id: str
+    source_id: str
+    target_id: str
+    trust_direction: str | None
+    trust_type: str | None
+    sid_filtering_enabled: bool | None
+
+
+@dataclass(frozen=True, slots=True)
 class UnmodeledObservation:
     """Observed relationship evidence outside every implemented rule's scope.
 
@@ -177,6 +201,75 @@ UNCONSTRAINED_DELEGATION_RULE = SecurityRule(
         "is used; validate necessity and protections before assigning impact."
     ),
     reference="https://learn.microsoft.com/en-us/windows/win32/adschema/a-useraccountcontrol",
+)
+
+GPO_LINK_SCOPE_RULE = SecurityRule(
+    rule_id="LATTICE-AD-GPO-LINK-SCOPE-001",
+    version="1.0",
+    title="Observed GPO link targeting a domain or privileged OU",
+    source_types=("gpo",),
+    target_type="ou or domain",
+    relationship_type="gpo_link",
+    direction="gpo -> ou or domain (containing privileged objects)",
+    required_evidence=(
+        "A validated gpo_link relationship from a GPO object to a domain or OU object.",
+        "Either the target is a domain object, or bounded contains chains from the target OU "
+        "include at least one recognized privileged group, privileged-group member, or "
+        "unconstrained-delegation principal.",
+    ),
+    target_rids=(512, 518, 519),
+    prerequisites=(
+        "The linked GPO object and target link order remain current in Active Directory.",
+        "Any effective Group Policy application requires matching security filtering, WMI "
+        "filtering, link enabled status, and GP inheritance/enforcement evaluation.",
+    ),
+    limitations=(
+        "GPO link presence does not prove effective GPO application, WMI filter match, security "
+        "filtering applicability, GPO permission abuseability, or exploitability.",
+        "Group Policy settings contents, GPO DACLs, WMI filters, RSOP precedence, ADCS, and "
+        "effective token construction are not evaluated.",
+        "OU containment depth is bounded to 16 hops; unexported ChildObjects or external "
+        "containers leave scope coverage incomplete.",
+    ),
+    security_implication=(
+        "Administrative/structural scope lead indicating the GPO is linked above a domain "
+        "boundary or privileged identities; verify authoritative GPO ACLs, link state, and RSOP."
+    ),
+    reference="https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gpod/",
+)
+
+DOMAIN_TRUST_RULE = SecurityRule(
+    rule_id="LATTICE-AD-DOMAIN-TRUST-001",
+    version="1.0",
+    title="Observed cross-domain trust relationship",
+    source_types=("domain",),
+    target_type="domain",
+    relationship_type="domain_trust",
+    direction="source domain -> target domain",
+    required_evidence=(
+        "A validated domain_trust relationship between two distinct domain objects.",
+        "Optional trust_direction, trust_type, and sid_filtering_enabled flags are retained "
+        "verbatim when present and marked uncertain when absent.",
+    ),
+    target_rids=(),
+    prerequisites=(
+        "The trust relationship and reported attributes reflect current directory state.",
+        "Cross-domain exposure depends on trust direction, transitivity, SID filtering/quarantine, "
+        "selective authentication, and account protections not verified offline.",
+    ),
+    limitations=(
+        "Observed domain trust metadata does not prove cross-domain authentication reach, SID "
+        "history injection, TGT delegation, or exploitability.",
+        "When trust_direction, trust_type, or sid_filtering_enabled is absent from the import, "
+        "its state remains unknown and must not be assumed safe or unsafe.",
+        "Trust transitivity, selective authentication, and live AD forest configuration are "
+        "unmodeled.",
+    ),
+    security_implication=(
+        "Cross-domain trust boundary recorded for structural review; validate trust attributes, "
+        "SID filtering, and selective authentication in the authoritative directory."
+    ),
+    reference="https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/c0d2666d-38f5-43a5-9da9-59260292f6c1",
 )
 
 MEMBERSHIP_PATH_REVIEW_RULE = SecurityRule(
@@ -594,6 +687,8 @@ def list_rules() -> tuple[SecurityRule, ...]:
         DCSYNC_RULE,
         *COMPUTER_RELATIONSHIP_RULES,
         UNCONSTRAINED_DELEGATION_RULE,
+        GPO_LINK_SCOPE_RULE,
+        DOMAIN_TRUST_RULE,
         MEMBERSHIP_PATH_REVIEW_RULE,
     )
 
@@ -1031,6 +1126,134 @@ def evaluate_generic_write_permissions(dataset: DirectoryDataset) -> tuple[Permi
     )
 
 
+def _privileged_scope_object_ids(dataset: DirectoryDataset) -> set[str]:
+    _, _, _, privileged_groups = _membership_graph(dataset)
+    privileged = set(privileged_groups)
+    privileged.update(item.source_id for item in evaluate_membership_transitions(dataset))
+    privileged.update(item.source_id for item in evaluate_primary_group_transitions(dataset))
+    privileged.update(item.object_id for item in evaluate_unconstrained_delegation(dataset))
+    return privileged
+
+
+def _contained_privileged_objects(
+    start_id: str,
+    *,
+    contains_adjacency: dict[str, list[tuple[str, str]]],
+    object_types: dict[str, str],
+    privileged_objects: set[str],
+    expansions: int,
+) -> tuple[tuple[str, ...], tuple[str, ...], int]:
+    queue: deque[tuple[str, int, tuple[str, ...]]] = deque([(start_id, 0, ())])
+    visited: set[str] = {start_id}
+    found_objects: set[str] = set()
+    used_relationships: set[str] = set()
+    while queue:
+        current, depth, path_rels = queue.popleft()
+        if depth >= 16:
+            continue
+        for child_id, relationship_id in contains_adjacency.get(current, ()):
+            expansions += 1
+            if expansions > 1_000_000:
+                raise RuleEvaluationError("OU containment evaluation exceeded its expansion limit")
+            if child_id not in object_types:
+                continue
+            next_rels = (*path_rels, relationship_id)
+            if child_id in privileged_objects:
+                found_objects.add(child_id)
+                used_relationships.update(next_rels)
+            if child_id not in visited and object_types[child_id] == "ou":
+                visited.add(child_id)
+                queue.append((child_id, depth + 1, next_rels))
+    return tuple(sorted(found_objects)), tuple(sorted(used_relationships)), expansions
+
+
+def evaluate_gpo_link_scope(dataset: DirectoryDataset) -> tuple[GpoLinkEvidence, ...]:
+    """Return observed gpo_link records targeting a domain or privileged-containing OU."""
+    objects = {item.id: item for item in dataset.objects}
+    object_types = {item.id: item.type.value for item in dataset.objects}
+    privileged_objects = _privileged_scope_object_ids(dataset)
+    contains_adjacency: dict[str, list[tuple[str, str]]] = {}
+    for relationship in dataset.relationships:
+        if relationship.type.value == "contains":
+            contains_adjacency.setdefault(relationship.source_id, []).append(
+                (relationship.target_id, relationship.id)
+            )
+    for children in contains_adjacency.values():
+        children.sort()
+
+    evidence: list[GpoLinkEvidence] = []
+    expansions = 0
+    for relationship in dataset.relationships:
+        if relationship.type.value != GPO_LINK_SCOPE_RULE.relationship_type:
+            continue
+        source = objects.get(relationship.source_id)
+        target = objects.get(relationship.target_id)
+        if source is None or target is None:
+            continue
+        if source.type.value != "gpo" or target.type.value not in {"ou", "domain"}:
+            continue
+        contained_priv, containment_ids, expansions = _contained_privileged_objects(
+            target.id,
+            contains_adjacency=contains_adjacency,
+            object_types=object_types,
+            privileged_objects=privileged_objects,
+            expansions=expansions,
+        )
+        if target.type.value == "ou" and not contained_priv:
+            continue
+        evidence.append(
+            GpoLinkEvidence(
+                rule=GPO_LINK_SCOPE_RULE,
+                relationship_id=relationship.id,
+                source_id=source.id,
+                target_id=target.id,
+                target_type=target.type.value,
+                enforced=relationship.enforced,
+                blocks_inheritance=target.blocks_inheritance if target.type.value == "ou" else None,
+                privileged_object_ids=contained_priv or (target.id,),
+                containment_relationship_ids=containment_ids,
+            )
+        )
+    return tuple(
+        sorted(evidence, key=lambda item: (item.source_id, item.target_id, item.relationship_id))
+    )
+
+
+def evaluate_domain_trusts(dataset: DirectoryDataset) -> tuple[DomainTrustEvidence, ...]:
+    """Return observed cross-domain trust records excluding disabled trusts."""
+    objects = {item.id: item for item in dataset.objects}
+    evidence: list[DomainTrustEvidence] = []
+    for relationship in dataset.relationships:
+        if relationship.type.value != DOMAIN_TRUST_RULE.relationship_type:
+            continue
+        source = objects.get(relationship.source_id)
+        target = objects.get(relationship.target_id)
+        if source is None or target is None or source.id == target.id:
+            continue
+        if source.type.value != "domain" or target.type.value != "domain":
+            continue
+        direction = (
+            relationship.trust_direction.value if relationship.trust_direction is not None else None
+        )
+        if direction == "disabled":
+            continue
+        trust_type = relationship.trust_type.value if relationship.trust_type is not None else None
+        evidence.append(
+            DomainTrustEvidence(
+                rule=DOMAIN_TRUST_RULE,
+                relationship_id=relationship.id,
+                source_id=source.id,
+                target_id=target.id,
+                trust_direction=direction,
+                trust_type=trust_type,
+                sid_filtering_enabled=relationship.sid_filtering_enabled,
+            )
+        )
+    return tuple(
+        sorted(evidence, key=lambda item: (item.source_id, item.target_id, item.relationship_id))
+    )
+
+
 def evaluate_unmodeled_observations(dataset: DirectoryDataset) -> tuple[UnmodeledObservation, ...]:
     """Return observed relationships that no implemented rule can evaluate.
 
@@ -1147,6 +1370,65 @@ def evaluate_unmodeled_observations(dataset: DirectoryDataset) -> tuple[Unmodele
                         reason=(
                             "a replication right was observed without the complementary "
                             "GetChanges/GetChangesAll pair; no DCSync rule finding was generated"
+                        ),
+                    )
+                )
+        elif relationship.type.value == "gpo_link":
+            source = objects.get(relationship.source_id)
+            target = objects.get(relationship.target_id)
+            if (
+                source is None
+                or target is None
+                or source.type.value != "gpo"
+                or target.type.value not in {"ou", "domain"}
+            ):
+                observations.append(
+                    UnmodeledObservation(
+                        relationship_id=relationship.id,
+                        relationship_type=relationship.type.value,
+                        source_id=relationship.source_id,
+                        target_id=relationship.target_id,
+                        reason=(
+                            "gpo_link endpoints are outside the LATTICE-AD-GPO-LINK-SCOPE-001 "
+                            "gpo -> ou|domain scope; no GPO scope finding was generated"
+                        ),
+                    )
+                )
+        elif relationship.type.value == "domain_trust":
+            source = objects.get(relationship.source_id)
+            target = objects.get(relationship.target_id)
+            if (
+                source is None
+                or target is None
+                or source.id == target.id
+                or source.type.value != "domain"
+                or target.type.value != "domain"
+            ):
+                observations.append(
+                    UnmodeledObservation(
+                        relationship_id=relationship.id,
+                        relationship_type=relationship.type.value,
+                        source_id=relationship.source_id,
+                        target_id=relationship.target_id,
+                        reason=(
+                            "domain_trust endpoints must be two distinct domain objects for "
+                            "LATTICE-AD-DOMAIN-TRUST-001; no trust finding was generated"
+                        ),
+                    )
+                )
+            elif (
+                relationship.trust_direction is not None
+                and relationship.trust_direction.value == "disabled"
+            ):
+                observations.append(
+                    UnmodeledObservation(
+                        relationship_id=relationship.id,
+                        relationship_type=relationship.type.value,
+                        source_id=relationship.source_id,
+                        target_id=relationship.target_id,
+                        reason=(
+                            "domain trust direction is 'disabled'; no active cross-domain trust "
+                            "finding was generated"
                         ),
                     )
                 )
