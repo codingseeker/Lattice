@@ -4,13 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lattice-ad-analysis"
-version = "0.4.0"
+version = "1.0.0"
 description = "Offline analysis of modeled Active Directory relationships and potential paths."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "networkx>=3.4,<4",
     "pydantic>=2.10,<3",
+    "rich>=13.0",
     "typer>=0.15,<1",
 ]
 

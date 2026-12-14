@@ -894,3 +894,41 @@ def test_import_ous_gpos_and_domain_trusts_fail_closed_and_keep_opengraph_bounda
     rules = {item["rule_id"] for item in findings_doc["findings"]}
     assert rules == {"LATTICE-AD-GPO-LINK-SCOPE-001", "LATTICE-AD-DOMAIN-TRUST-001"}
     assert findings_doc["finding_count"] == 3
+
+
+def test_import_collection_directory_skips_symlinks_and_non_json(tmp_path: Path) -> None:
+    export_dir = tmp_path / "sh_export_dir"
+    export_dir.mkdir()
+    _category(
+        export_dir / "20261214_users.json",
+        "users",
+        [
+            {
+                "ObjectIdentifier": "S-1-5-21-100-200-300-1001",
+                "Properties": {"name": "USER1@CORP.LOCAL"},
+            }
+        ],
+    )
+    _category(
+        export_dir / "20261214_groups.json",
+        "groups",
+        [
+            {
+                "ObjectIdentifier": "S-1-5-21-100-200-300-512",
+                "Properties": {"name": "DOMAIN ADMINS@CORP.LOCAL"},
+                "Members": [
+                    {"ObjectIdentifier": "S-1-5-21-100-200-300-1001", "ObjectType": "User"}
+                ],
+            }
+        ],
+    )
+    (export_dir / "README.txt").write_text("not json", encoding="utf-8")
+    try:
+        (export_dir / "20261214_computers.json").symlink_to(export_dir / "20261214_users.json")
+    except OSError:
+        pass
+
+    imported = import_collection(export_dir)
+    assert set(str(imported.metadata["categories"]).split(",")) == {"groups", "users"}
+    assert len(imported.dataset.objects) == 2
+    assert len(imported.dataset.relationships) == 1

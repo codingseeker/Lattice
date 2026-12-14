@@ -21,15 +21,7 @@ from typing import Any, cast
 
 from lattice import __version__
 from lattice.casework import read_casework
-from lattice.findings import (
-    generate_acl_permission_findings,
-    generate_computer_relationship_findings,
-    generate_domain_trust_findings,
-    generate_gpo_link_findings,
-    generate_primary_group_findings,
-    generate_privileged_findings,
-    generate_unconstrained_delegation_findings,
-)
+from lattice.findings import generate_all_rule_findings
 from lattice.input import parse_file
 from lattice.lifecycle import (
     ENTITY_ID_PATTERN,
@@ -142,15 +134,7 @@ def _snapshot_findings(
             f"snapshot {directory!r} fingerprint does not match registered snapshot; "
             "run lattice doctor"
         )
-    findings = (
-        generate_privileged_findings(dataset)
-        + generate_primary_group_findings(dataset)
-        + generate_acl_permission_findings(dataset)
-        + generate_computer_relationship_findings(dataset)
-        + generate_unconstrained_delegation_findings(dataset)
-        + generate_gpo_link_findings(dataset)
-        + generate_domain_trust_findings(dataset)
-    )
+    findings = generate_all_rule_findings(dataset)
     serialized = [item.model_dump(mode="json") for item in findings]
     serialized.sort(key=lambda item: str(item["finding_id"]))
     unmodeled = [

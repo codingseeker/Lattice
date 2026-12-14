@@ -9,12 +9,14 @@ import stat
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import typer
+import typer.core
 
 from lattice import __version__
-from lattice.analysis import AnalysisError, AnalysisMode, analyze_paths
+from lattice.analysis import AnalysisError, AnalysisMode, AnalysisPath, analyze_paths
 from lattice.backup import WorkspaceBackupError, backup_workspace, verify_workspace_backup
 from lattice.bundle import (
     BundleError,
@@ -31,22 +33,24 @@ from lattice.cli_json import (
     finding_detail_document,
     finding_summary_document,
     findings_document,
+    path_document,
     rules_list_document,
     rules_show_document,
+    unmodeled_document,
     validation_document,
+)
+from lattice.console import (
+    collection_categories,
+    render_diff_output,
+    render_scan_output,
+    stderr_status,
 )
 from lattice.findings import (
     AnalysisReport,
     Finding,
     FindingGenerationError,
     build_report,
-    generate_acl_permission_findings,
-    generate_computer_relationship_findings,
-    generate_domain_trust_findings,
-    generate_gpo_link_findings,
-    generate_primary_group_findings,
-    generate_privileged_findings,
-    generate_unconstrained_delegation_findings,
+    generate_all_rule_findings,
 )
 from lattice.graph import GraphBuildError, build_graph
 from lattice.input import ValidationResult, parse_file
@@ -80,7 +84,9 @@ from lattice.lifecycle import (
     resolve_dataset,
     set_investigation_status,
 )
+from lattice.models import DirectoryDataset, DirectoryObject
 from lattice.reporting import (
+    MAX_REPORT_BYTES,
     PDFReportError,
     ReportSizeError,
     ReportWriteError,
@@ -114,7 +120,7 @@ from lattice.rules import (
     get_rule,
     list_rules,
 )
-from lattice.sharphound import SharpHoundError, import_collection
+from lattice.sharphound import SharpHoundError, _category_for_name, import_collection
 from lattice.temporal import (
     COMPARISON_SCHEMA_VERSION,
     SnapshotComparisonError,
@@ -132,9 +138,22 @@ from lattice.workspace import (
     workspace_status,
 )
 
+
+class LatticeGroup(typer.core.TyperGroup):
+    """Route nmap-style positional targets directly to the scan command."""
+
+    def resolve_command(self, ctx: Any, args: list[str]) -> tuple[str | None, Any, list[str]]:
+        if args and not args[0].startswith("-") and self.get_command(ctx, args[0]) is None:
+            scan_cmd = self.get_command(ctx, "scan")
+            if scan_cmd is not None:
+                return "scan", scan_cmd, args
+        return super().resolve_command(ctx, args)
+
+
 app = typer.Typer(
     name="lattice",
     help="Offline analysis of modeled Active Directory relationships.",
+    cls=LatticeGroup,
     invoke_without_command=True,
 )
 rules_app = typer.Typer(name="rules", help="List implemented, versioned analysis rules.")
@@ -343,7 +362,7 @@ def import_data(
         help="Attach this import as a new snapshot of an existing logical dataset.",
     ),
 ) -> None:
-    """Import a supported SharpHound category JSON file or ZIP collection."""
+    """Import a SharpHound directory, category JSON file, or ZIP collection."""
     try:
         root = workspace_path()
         if not root.exists():
@@ -353,7 +372,8 @@ def import_data(
         # directory is not mistaken for an independently derived dataset.
         read_registry(root)
         imported = import_collection(collection)
-        source_name = Path(collection).stem
+        source_path = Path(collection)
+        source_name = source_path.stem or source_path.resolve().name
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", source_name).strip("-._")[:48] or "collection"
         used = set(info.get("datasets", []))
         dataset_name = safe_name
@@ -1114,15 +1134,7 @@ def _workspace_rule_findings(
     parsed = parse_file(str(dataset_file(selected)))
     if not parsed.valid or parsed.data is None:
         raise WorkspaceError("stored dataset failed validation")
-    items = (
-        generate_privileged_findings(parsed.data)
-        + generate_primary_group_findings(parsed.data)
-        + generate_acl_permission_findings(parsed.data)
-        + generate_computer_relationship_findings(parsed.data)
-        + generate_unconstrained_delegation_findings(parsed.data)
-        + generate_gpo_link_findings(parsed.data)
-        + generate_domain_trust_findings(parsed.data)
-    )
+    items = generate_all_rule_findings(parsed.data)
     return root, selected, items, evaluate_unmodeled_observations(parsed.data)
 
 
@@ -2182,6 +2194,543 @@ def export(
             f"OpenGraph export ({len(dataset.objects)} nodes, "
             f"{len(dataset.relationships)} edges) written to {written}"
         )
+    )
+
+
+_MAX_SCAN_PATHS_TOTAL = 100
+
+
+def _load_scan_target(
+    target: str,
+) -> tuple[DirectoryDataset, str, dict[str, Any] | None]:
+    """Load a directory, ZIP archive, SharpHound JSON, or schema 1.0 JSON without workspace I/O."""
+    path = Path(target)
+    if path.is_symlink():
+        raise SharpHoundError("scan target must not be a symbolic link")
+    if not path.exists():
+        raise SharpHoundError(f"scan target not found: {target}")
+    if path.is_dir():
+        imported = import_collection(path)
+        return imported.dataset, "sharphound_directory", imported.metadata
+    if not path.is_file():
+        raise SharpHoundError(f"scan target must be a regular file or directory: {target}")
+    if path.suffix.lower() == ".zip":
+        imported = import_collection(path)
+        return imported.dataset, "sharphound_zip", imported.metadata
+    if _category_for_name(path.name.lower()) is not None:
+        imported = import_collection(path)
+        return imported.dataset, "sharphound_json", imported.metadata
+    validation = parse_file(str(path))
+    if not validation.valid or validation.data is None:
+        _emit_validation_diagnostics(validation)
+        raise typer.Exit(code=2)
+    return validation.data, "lattice_json", None
+
+
+def _resolve_scan_object(
+    dataset: DirectoryDataset, query: str, *, flag_name: str
+) -> DirectoryObject:
+    """Resolve one object cleanly by exact ID, case-insensitive name, or unique substring."""
+    stripped = query.strip()
+    if not stripped or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
+        raise ValueError(f"{flag_name} query must be non-empty printable text")
+    needle = stripped.casefold()
+    tiers: list[list[DirectoryObject]] = [
+        [obj for obj in dataset.objects if obj.id == stripped],
+        [obj for obj in dataset.objects if obj.id.casefold() == needle],
+        [obj for obj in dataset.objects if obj.name is not None and obj.name.casefold() == needle],
+        [
+            obj
+            for obj in dataset.objects
+            if (obj.name is not None and needle in obj.name.casefold())
+            or needle in obj.id.casefold()
+        ],
+    ]
+    for tier in tiers:
+        if len(tier) == 1:
+            return tier[0]
+        if len(tier) > 1:
+            sorted_candidates = sorted(tier, key=lambda item: item.id)
+            preview = ", ".join(
+                f"{item.name} ({item.id})" if item.name else item.id
+                for item in sorted_candidates[:8]
+            )
+            extra = (
+                f", ... (+{len(sorted_candidates) - 8} more)" if len(sorted_candidates) > 8 else ""
+            )
+            raise ValueError(
+                f"ambiguous {flag_name}={query!r} matched {len(sorted_candidates)} objects: "
+                f"{preview}{extra}; pass a more specific name or exact ObjectIdentifier"
+            )
+    raise ValueError(f"no objects matched {flag_name}={query!r}")
+
+
+def _build_scan_json(
+    *,
+    target: str,
+    target_kind: str,
+    dataset: DirectoryDataset,
+    collection_meta: dict[str, Any] | None,
+    all_findings: list[Finding],
+    findings: list[Finding],
+    unmodeled: tuple[UnmodeledObservation, ...],
+    from_query: str | None,
+    to_query: str | None,
+    matched_from: DirectoryObject | None,
+    matched_to: DirectoryObject | None,
+    discovered_paths: list[AnalysisPath],
+    paths_truncated: bool,
+) -> dict[str, Any]:
+    object_names = {obj.id: obj.name for obj in dataset.objects}
+    doc: dict[str, Any] = {
+        "command": "scan",
+        "target": target,
+        "target_kind": target_kind,
+        "objects": len(dataset.objects),
+        "relationships": len(dataset.relationships),
+        "filters": {
+            "from": from_query,
+            "to": to_query,
+            "matched_from_ids": [matched_from.id] if matched_from is not None else [],
+            "matched_to_ids": [matched_to.id] if matched_to is not None else [],
+        },
+        "finding_count": len(findings),
+        "total_findings": len(all_findings),
+        "findings": [
+            {
+                "finding_id": item.finding_id,
+                "rule_id": item.rule_id,
+                "rule_version": item.rule_version,
+                "category": item.category.value,
+                "title": item.title,
+                "source_id": item.source_id,
+                "source_name": object_names.get(item.source_id),
+                "target_id": item.target_id,
+                "target_name": object_names.get(item.target_id),
+                "relationship_type_signature": list(item.relationship_type_signature),
+                "severity": item.severity.value,
+                "confidence": item.confidence.value,
+                "limitations": list(item.limitations),
+            }
+            for item in findings
+        ],
+        "paths": [path_document(item) for item in discovered_paths],
+        "paths_truncated": paths_truncated,
+        "unmodeled_count": len(unmodeled),
+        "unmodeled_observations": [unmodeled_document(item) for item in unmodeled],
+        "notes": [
+            "Structural or permission evidence only; "
+            "graph connectivity does not prove exploitability."
+        ],
+    }
+    if collection_meta is not None:
+        doc["ingest"] = {
+            "categories": collection_categories(collection_meta),
+            "invalid_records": int(collection_meta.get("invalid_records", 0)),
+        }
+    return doc
+
+
+def _diff_collection_records(
+    before_items: list[Any], after_items: list[Any], *, id_attr: str
+) -> dict[str, list[dict[str, Any]]]:
+    before_map = {str(getattr(item, id_attr)): item for item in before_items}
+    after_map = {str(getattr(item, id_attr)): item for item in after_items}
+    added: list[dict[str, Any]] = []
+    removed: list[dict[str, Any]] = []
+    changed: list[dict[str, Any]] = []
+    for identifier in sorted(before_map.keys() | after_map.keys()):
+        left = before_map.get(identifier)
+        right = after_map.get(identifier)
+        if left is None and right is not None:
+            added.append(
+                {
+                    "id": identifier,
+                    "after": right.model_dump(mode="json", exclude_none=True),
+                }
+            )
+            continue
+        if right is None and left is not None:
+            removed.append(
+                {
+                    "id": identifier,
+                    "before": left.model_dump(mode="json", exclude_none=True),
+                }
+            )
+            continue
+        if left is None or right is None:
+            raise ValueError(f"internal comparison mismatch for record {identifier!r}")
+        left_dict = left.model_dump(mode="json", exclude_none=True)
+        right_dict = right.model_dump(mode="json", exclude_none=True)
+        if left_dict != right_dict:
+            changed_fields = sorted(
+                key
+                for key in left_dict.keys() | right_dict.keys()
+                if left_dict.get(key) != right_dict.get(key)
+            )
+            changed.append(
+                {
+                    "id": identifier,
+                    "changed_fields": changed_fields,
+                    "before": left_dict,
+                    "after": right_dict,
+                }
+            )
+    return {"added": added, "removed": removed, "changed": changed}
+
+
+def _emit_rendered_or_write(
+    *,
+    rendered: str,
+    output: str | None,
+    force: bool,
+    json_requested: bool,
+    json_written_summary: dict[str, Any],
+    human_written_message: str,
+) -> None:
+    if output is None:
+        typer.echo(rendered, nl=False)
+        return
+    try:
+        written = write_report_content(rendered, output, overwrite=force)
+    except ReportWriteError as exc:
+        typer.echo(f"ERROR [ReportWriteError]: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    if json_requested:
+        _emit_json({**json_written_summary, "written_to": str(written)})
+        return
+    typer.echo(_escape_terminal_text(f"{human_written_message} written to {written}"))
+
+
+@app.command()
+def scan(
+    target: str = typer.Argument(
+        ...,
+        help="SharpHound directory, .zip archive, category .json, or schema 1.0 .json file.",
+    ),
+    from_query: str | None = typer.Option(
+        None,
+        "--from",
+        help="Filter findings and start paths from one unique object name or ID.",
+    ),
+    to_query: str | None = typer.Option(
+        None,
+        "--to",
+        help="Filter findings and end paths at one unique object name or ID.",
+    ),
+    verbose: bool = typer.Option(
+        False,
+        "--verbose",
+        "-v",
+        help="Expand full evidence IDs, assumptions, and unmodeled observations.",
+    ),
+    quiet: bool = typer.Option(
+        False,
+        "--quiet",
+        "-q",
+        help="Suppress spinners, colors, header banners, and summary tables.",
+    ),
+    no_color: bool = typer.Option(
+        False,
+        "--no-color",
+        help="Disable ANSI color sequences in terminal output.",
+    ),
+    output: str | None = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Optional file path to write output instead of printing only to stdout.",
+    ),
+    force: bool = typer.Option(False, "--force", help="Overwrite --output if it exists."),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit one deterministic machine-readable JSON document on success.",
+    ),
+) -> None:
+    """Scan a SharpHound export or Lattice JSON directly without touching workspace state."""
+    started = perf_counter()
+    use_json = _json_requested(json_output)
+    target_label = Path(target).name or target
+    try:
+        with stderr_status(json_mode=use_json, quiet=quiet, no_color=no_color) as status:
+            if status is not None:
+                status.update(f"[*] Loading & validating target ({target_label})...")
+            dataset, target_kind, collection_meta = _load_scan_target(target)
+
+            if status is not None:
+                status.update(
+                    f"[*] Building bounded directory graph ({len(dataset.objects)} objects, "
+                    f"{len(dataset.relationships)} edges)..."
+                )
+            graph = build_graph(dataset)
+            matched_from = (
+                _resolve_scan_object(dataset, from_query, flag_name="--from")
+                if from_query is not None
+                else None
+            )
+            matched_to = (
+                _resolve_scan_object(dataset, to_query, flag_name="--to")
+                if to_query is not None
+                else None
+            )
+
+            if status is not None:
+                status.update("[*] Evaluating conservative AD rules...")
+            all_findings = sorted(
+                generate_all_rule_findings(dataset),
+                key=lambda item: (
+                    item.rule_id,
+                    item.category.value,
+                    item.source_id,
+                    item.target_id,
+                    item.finding_id,
+                ),
+            )
+            unmodeled = evaluate_unmodeled_observations(dataset)
+            findings = [
+                item
+                for item in all_findings
+                if (matched_from is None or item.source_id == matched_from.id)
+                and (matched_to is None or item.target_id == matched_to.id)
+            ]
+            discovered_paths: list[AnalysisPath] = []
+            paths_truncated = False
+            if matched_from is not None and matched_to is not None:
+                result = analyze_paths(
+                    graph,
+                    matched_from.id,
+                    [matched_to.id],
+                    mode=AnalysisMode.STRUCTURAL,
+                    max_paths=_MAX_SCAN_PATHS_TOTAL,
+                )
+                discovered_paths.extend(result.paths)
+                paths_truncated = result.truncated
+
+        elapsed = perf_counter() - started
+        if use_json:
+            payload = _build_scan_json(
+                target=target,
+                target_kind=target_kind,
+                dataset=dataset,
+                collection_meta=collection_meta,
+                all_findings=all_findings,
+                findings=findings,
+                unmodeled=unmodeled,
+                from_query=from_query,
+                to_query=to_query,
+                matched_from=matched_from,
+                matched_to=matched_to,
+                discovered_paths=discovered_paths,
+                paths_truncated=paths_truncated,
+            )
+            rendered = (
+                json.dumps(payload, ensure_ascii=True, sort_keys=True, indent=2, allow_nan=False)
+                + "\n"
+            )
+            if len(rendered.encode("utf-8")) > MAX_REPORT_BYTES:
+                raise ReportSizeError("scan JSON output exceeds maximum bounded report size")
+        else:
+            rendered = render_scan_output(
+                target=target,
+                target_kind=target_kind,
+                dataset=dataset,
+                collection_meta=collection_meta,
+                all_findings=all_findings,
+                findings=findings,
+                unmodeled=unmodeled,
+                from_query=from_query,
+                to_query=to_query,
+                matched_from=matched_from,
+                matched_to=matched_to,
+                discovered_paths=discovered_paths,
+                paths_truncated=paths_truncated,
+                elapsed_seconds=elapsed,
+                quiet=quiet,
+                verbose=verbose,
+                no_color=no_color,
+            )
+    except (
+        SharpHoundError,
+        FindingGenerationError,
+        RuleEvaluationError,
+        GraphBuildError,
+        AnalysisError,
+        ReportSizeError,
+        ValueError,
+    ) as exc:
+        typer.echo(f"ERROR: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    _emit_rendered_or_write(
+        rendered=rendered,
+        output=output,
+        force=force,
+        json_requested=use_json,
+        json_written_summary={
+            "command": "scan",
+            "target": target,
+            "target_kind": target_kind,
+            "finding_count": len(findings),
+        },
+        human_written_message=f"Scan output ({len(findings)} findings)",
+    )
+
+
+@app.command()
+def diff(
+    before: str = typer.Argument(
+        ...,
+        help="Baseline SharpHound directory, .zip archive, category .json, or schema 1.0 .json.",
+    ),
+    after: str = typer.Argument(
+        ...,
+        help="Target SharpHound directory, .zip archive, category .json, or schema 1.0 .json.",
+    ),
+    verbose: bool = typer.Option(
+        False,
+        "--verbose",
+        "-v",
+        help="Expand up to 200 diff entries per section instead of 50.",
+    ),
+    quiet: bool = typer.Option(
+        False,
+        "--quiet",
+        "-q",
+        help="Suppress spinners, colors, header banners, and summary tables.",
+    ),
+    no_color: bool = typer.Option(
+        False,
+        "--no-color",
+        help="Disable ANSI color sequences in terminal output.",
+    ),
+    output: str | None = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Optional file path to write diff output instead of printing only to stdout.",
+    ),
+    force: bool = typer.Option(False, "--force", help="Overwrite --output if it exists."),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit one deterministic machine-readable JSON diff document on success.",
+    ),
+) -> None:
+    """Compare two directories, ZIP archives, or JSON exports without touching workspace state."""
+    started = perf_counter()
+    use_json = _json_requested(json_output)
+    before_label = Path(before).name or before
+    after_label = Path(after).name or after
+    try:
+        with stderr_status(json_mode=use_json, quiet=quiet, no_color=no_color) as status:
+            if status is not None:
+                status.update(
+                    f"[*] Loading & validating targets ({before_label}, {after_label})..."
+                )
+            before_dataset, before_kind, before_meta = _load_scan_target(before)
+            after_dataset, after_kind, after_meta = _load_scan_target(after)
+
+            if status is not None:
+                status.update("[*] Diffing normalized objects and relationships...")
+            obj_diff = _diff_collection_records(
+                before_dataset.objects, after_dataset.objects, id_attr="id"
+            )
+            rel_diff = _diff_collection_records(
+                before_dataset.relationships, after_dataset.relationships, id_attr="id"
+            )
+
+            if status is not None:
+                status.update("[*] Evaluating and diffing conservative AD findings...")
+            before_findings = generate_all_rule_findings(before_dataset)
+            after_findings = generate_all_rule_findings(after_dataset)
+            finding_diff = _diff_collection_records(
+                before_findings, after_findings, id_attr="finding_id"
+            )
+
+            notes: list[str] = [
+                "Comparison covers supplied offline snapshots only; "
+                "absent records are unverified in live AD."
+            ]
+            before_cats = set(collection_categories(before_meta))
+            after_cats = set(collection_categories(after_meta))
+            if before_cats != after_cats and (before_cats or after_cats):
+                notes.append(
+                    "Imported category coverage differs between snapshots "
+                    f"(before={sorted(before_cats)}, after={sorted(after_cats)})."
+                )
+            diff_doc: dict[str, Any] = {
+                "command": "diff",
+                "before": {
+                    "target": before,
+                    "target_kind": before_kind,
+                    "objects": len(before_dataset.objects),
+                    "relationships": len(before_dataset.relationships),
+                    "findings": len(before_findings),
+                },
+                "after": {
+                    "target": after,
+                    "target_kind": after_kind,
+                    "objects": len(after_dataset.objects),
+                    "relationships": len(after_dataset.relationships),
+                    "findings": len(after_findings),
+                },
+                "summary": {
+                    "objects": {k: len(v) for k, v in obj_diff.items()},
+                    "relationships": {k: len(v) for k, v in rel_diff.items()},
+                    "findings": {k: len(v) for k, v in finding_diff.items()},
+                },
+                "objects": obj_diff,
+                "relationships": rel_diff,
+                "findings": finding_diff,
+                "notes": notes,
+            }
+
+        elapsed = perf_counter() - started
+        if use_json:
+            rendered = (
+                json.dumps(diff_doc, ensure_ascii=True, sort_keys=True, indent=2, allow_nan=False)
+                + "\n"
+            )
+            if len(rendered.encode("utf-8")) > MAX_REPORT_BYTES:
+                raise ReportSizeError("diff JSON output exceeds maximum bounded report size")
+        else:
+            rendered = render_diff_output(
+                before_target=before,
+                before_kind=before_kind,
+                after_target=after,
+                after_kind=after_kind,
+                before_dataset=before_dataset,
+                after_dataset=after_dataset,
+                before_finding_count=len(before_findings),
+                after_finding_count=len(after_findings),
+                diff_doc=diff_doc,
+                elapsed_seconds=elapsed,
+                quiet=quiet,
+                verbose=verbose,
+                no_color=no_color,
+            )
+    except (
+        SharpHoundError,
+        FindingGenerationError,
+        ReportSizeError,
+        ValueError,
+    ) as exc:
+        typer.echo(f"ERROR: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    _emit_rendered_or_write(
+        rendered=rendered,
+        output=output,
+        force=force,
+        json_requested=use_json,
+        json_written_summary={
+            "command": "diff",
+            "before": before,
+            "after": after,
+            "summary": diff_doc["summary"],
+        },
+        human_written_message="Diff output",
     )
 
 

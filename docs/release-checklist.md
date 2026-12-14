@@ -778,5 +778,78 @@ and [\_\_init\_\_.py](../src/lattice/__init__.py).
   `lattice --json workspace backup`, and `lattice --json workspace verify-backup`
   all exited `0`. Temporary `build/`, `dist/`, and `src/*.egg-info` artifacts
   were removed.
-- **Commit state:** Milestone 8 / `v0.4.0` changes remain uncommitted in the
-  working tree pending manual `git add` / `commit` / `tag` / `push`.
+- **Commit state:** `v0.4.0` committed and tagged (`feat: add workspace backup
+  verification, investigation summary reports, and release v0.4.0`, tag
+  `v0.4.0` at `9d43f39`).
+
+## Milestone 9 verification (Docs/Threat-Model Sync, CLI Audit & Scale Validation)
+
+- **CLI consistency audit (`f360e5c`):** fixed `lattice import` next-step hint
+  to `Next: lattice inspect --dataset <name>` in [cli.py](../src/lattice/cli.py)
+  and added comprehensive help (`41` help commands), exit-code (`0`/`2`), global
+  `--json`, and truncation/cap fail-closed tests in `tests/test_cli_audit.py`.
+- **Scale stress benchmark:** `PYTHONPATH=src .venv/bin/python
+  benchmarks/benchmark_pipeline.py --sizes 100,1000,5000,10000 --repeats 3`
+  completed cleanly across `star` (`42.82`–`2,092.076 ms`, max RSS `101,136.0 KiB`)
+  and `branching` (`15.932`–`2,326.038 ms`, max RSS `102,412.0 KiB`) within the
+  32 MiB report limit.
+- **Documentation & threat-model sync:** updated [README.md](../README.md),
+  [threat-model.md](threat-model.md), [architecture.md](architecture.md),
+  [hardening.md](hardening.md), [reporting.md](reporting.md), and
+  [snapshot-comparison.md](snapshot-comparison.md); committed on `main` as
+  `f360e5c`.
+
+## Release v1.0.0 freeze & Milestone 10 verification (2026-12-14)
+
+Strict release freeze with no new features, refactoring, or dependencies. Version
+updated from `0.4.0` to `1.0.0` in [pyproject.toml](../pyproject.toml) and
+[\_\_init\_\_.py](../src/lattice/__init__.py), and added
+[CHANGELOG.md](../CHANGELOG.md) summarizing `v0.1.0` through `v1.0.0`.
+
+### Honest unverified-external boundaries
+
+- **Live directory / BloodHound CE ingest:** Lattice remains offline-only; neither
+  live AD collection/verification nor ingest into a running BloodHound CE server
+  was executed.
+- **Original audit source (`LAT-AUD-*`):** historical findings (`LAT-AUD-004`,
+  `006`–`008`, `010`–`013`, `015`–`017`) and original audit text remain marked
+  `NEEDS AUDIT SOURCE` because the original external audit report text is absent
+  from the repository.
+- **CI cloud & offline advisory scanner:** `.github/workflows/ci.yml` syntax and
+  local quality gates passed; GitHub Actions cloud execution and network
+  `pip-audit` database lookups were not run inside the offline sandbox.
+
+### v1.0.0 verification gate & offline packaging smoke test
+
+- **Offline packaging inspection:** `uv build --offline --out-dir
+  /tmp/lattice-v1.0.0-dist .` produced
+  `lattice_ad_analysis-1.0.0-py3-none-any.whl` (`128,716` bytes: 20 modules +
+  5 `dist-info` files, no caches/tests/workspace files) and
+  `lattice_ad_analysis-1.0.0.tar.gz` (`193,831` bytes). Repository `build/`,
+  `dist/`, and `src/*.egg-info` directories were removed.
+- **E2E wheel smoke test (`/tmp/lattice-v1.0.0-venv`, `/tmp/lattice-v1.0.0-smoke`):**
+  `uv pip check` reported all 14 packages compatible; outside the source tree,
+  `lattice --version` (`Lattice 1.0.0`), `lattice --json --version`,
+  `lattice --json init`, two-snapshot `lattice --json import`, `lattice --json doctor`,
+  `lattice --json investigation create`, `lattice --json compare --investigation`,
+  `lattice --json investigation report --format markdown --output`,
+  `lattice --json investigation export`,
+  `lattice --json investigation verify-bundle --workspace`,
+  `lattice --json workspace backup`, and `lattice --json workspace verify-backup`
+  all exited `0`.
+- **Test, lint, type & scenario gates:**
+  - `.venv/bin/python -m pytest -q`: **463 passed, 2 skipped** (environment-gated
+    root/device-node skips at `tests/test_security_regressions.py:346` and `:940`).
+  - `.venv/bin/ruff check .`: `All checks passed!`;
+    `.venv/bin/ruff format --check .`: `58 files already formatted`;
+    `.venv/bin/mypy src tests`: `Success: no issues found in 39 source files`;
+    `.venv/bin/pip check`: `No broken requirements found.`;
+    `git diff --check`: exit `0`.
+  - `PYTHONPATH=src .venv/bin/python benchmarks/evaluate_scenarios.py`: exit `0`
+    (`lattice: "1.0.0"`, structural `12 TP / 0 FP / 0 FN`, membership-context
+    `8 TP / 0 FP / 0 FN`, `invalid_or_not_evaluated_cases: 14`,
+    `security_transition_metrics.status: "not_evaluable"`).
+- **Commit state:** `v1.0.0` release-freeze edits (`pyproject.toml`,
+  `src/lattice/__init__.py`, `CHANGELOG.md`, `docs/release-checklist.md`)
+  remain uncommitted in the working tree for manual `git add` / `commit` /
+  `tag` / `push`.

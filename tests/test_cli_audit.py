@@ -64,6 +64,8 @@ ALL_HELP_PATHS: tuple[list[str], ...] = (
     ["compare", "--help"],
     ["investigate", "--help"],
     ["export", "--help"],
+    ["scan", "--help"],
+    ["diff", "--help"],
 )
 
 

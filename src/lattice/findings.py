@@ -463,14 +463,22 @@ def generate_findings(dataset: DirectoryDataset, result: AnalysisResult) -> list
                 ],
             )
         )
-    findings.extend(generate_privileged_findings(dataset))
-    findings.extend(generate_primary_group_findings(dataset))
-    findings.extend(generate_acl_permission_findings(dataset))
-    findings.extend(generate_computer_relationship_findings(dataset))
-    findings.extend(generate_unconstrained_delegation_findings(dataset))
-    findings.extend(generate_gpo_link_findings(dataset))
-    findings.extend(generate_domain_trust_findings(dataset))
+    findings.extend(generate_all_rule_findings(dataset))
     return sorted(findings, key=lambda item: item.finding_id)
+
+
+def generate_all_rule_findings(dataset: DirectoryDataset) -> list[Finding]:
+    """Generate deterministic dataset-wide findings across all implemented rules."""
+    items = (
+        generate_privileged_findings(dataset)
+        + generate_primary_group_findings(dataset)
+        + generate_acl_permission_findings(dataset)
+        + generate_computer_relationship_findings(dataset)
+        + generate_unconstrained_delegation_findings(dataset)
+        + generate_gpo_link_findings(dataset)
+        + generate_domain_trust_findings(dataset)
+    )
+    return sorted(items, key=lambda item: item.finding_id)
 
 
 def generate_generic_all_findings(dataset: DirectoryDataset) -> list[Finding]:

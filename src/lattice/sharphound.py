@@ -174,9 +174,55 @@ def _category_for_name(name: str) -> str | None:
     )
 
 
+def _read_directory_entries(source: Path) -> _SourceEntries:
+    entries: dict[str, bytes] = {}
+    total = 0
+    skipped = 0
+    seen = 0
+    try:
+        children = sorted(source.iterdir(), key=lambda item: item.name)
+    except OSError as exc:
+        raise SharpHoundError("unable to read collection directory") from exc
+    for entry in children:
+        seen += 1
+        if seen > MAX_ARCHIVE_ENTRIES:
+            raise SharpHoundError("directory collection has too many entries")
+        if entry.is_symlink() or entry.is_dir() or entry.suffix.lower() != ".json":
+            skipped += 1
+            continue
+        category = _category_for_name(entry.name)
+        if category is None:
+            skipped += 1
+            continue
+        key = f"{category}.json"
+        if key in entries:
+            raise SharpHoundError(
+                "directory contains multiple files for the same supported category"
+            )
+        content = _safe_json_file(entry)
+        total += len(content)
+        if total > MAX_COLLECTION_TOTAL:
+            raise SharpHoundError("directory collection exceeds total uncompressed size limit")
+        entries[key] = content
+    if not entries:
+        raise SharpHoundError("directory contains no supported SharpHound JSON collection files")
+    digest = hashlib.sha256()
+    for key, content in sorted(entries.items()):
+        digest.update(f"{key}\0{len(content)}\0".encode())
+        digest.update(hashlib.sha256(content).digest())
+    return _SourceEntries(
+        entries=entries,
+        source_sha256=digest.hexdigest(),
+        source_bytes=total,
+        entries_skipped=skipped,
+    )
+
+
 def _read_entries(source: Path) -> _SourceEntries:
     if source.is_symlink():
         raise SharpHoundError("collection input must not be a symbolic link")
+    if source.is_dir():
+        return _read_directory_entries(source)
     if source.suffix.lower() != ".zip":
         content = _safe_json_file(source)
         if len(content) > MAX_COLLECTION_FILE:
@@ -1057,7 +1103,7 @@ def import_collection(source: str | Path) -> ImportedCollection:
             "SharpHound import does not provide verified source or scope identity; "
             "snapshot comparisons remain qualified."
         ),
-        "source_file": path.name[:256],
+        "source_file": (path.name or path.resolve().name)[:256],
         "source_sha256": source_entries.source_sha256,
         "source_bytes": source_entries.source_bytes,
         "source_manifest": manifest,

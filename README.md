@@ -4,6 +4,22 @@ Lattice is an offline-first research tool for analyzing exported Active Director
 
 A modeled path is an analytical result, not evidence that a path is exploitable in a live environment. Lattice does not enumerate a domain, contact domain controllers, execute paths, collect credentials, or perform lateral movement.
 
+## Quickstart
+
+Install Lattice cleanly as a local CLI tool and run zero-ceremony scans directly against a SharpHound export directory, `.zip` archive, category `.json`, or schema 1.0 `.json` file with zero workspace disk side effects:
+
+```bash
+uv tool install -e .
+
+lattice ./sharphound_export
+lattice ./collection.zip
+lattice ./sharphound_export --from alice --to "Domain Admins"
+lattice ./sharphound_export --json
+lattice diff ./snap_before ./snap_after
+```
+
+Use `--from` and `--to` with object names (case-insensitive exact or unique substring match) or exact identifiers (`ObjectIdentifier` / SID) to filter findings and print structural path trees. Omit both flags to evaluate all modeled rules across the input, or use `lattice diff` to compare any two snapshots directly without creating a workspace.
+
 ## Validate a dataset
 
 Lattice accepts schema version 1.0 JSON with `user`, `group`, `computer`, `domain`, `ou`, and `gpo` objects and the documented relationship allowlist (`member_of`, `primary_group`, `contains`, `gpo_link`, `domain_trust`, selected ACL rights, replication rights, computer/session relationships, and delegation observations). See [`docs/data-model.md`](docs/data-model.md) and the synthetic example at [`fixtures/synthetic/valid.json`](fixtures/synthetic/valid.json).
@@ -25,7 +41,7 @@ Validation is offline and checks the schema, identifiers, duplicate IDs, and rel
 
 ## Private workspace and SharpHound import
 
-Lattice can create a user-owned workspace under `$XDG_DATA_HOME/lattice/workspaces/default` (or `~/.local/share/lattice/workspaces/default`) and private application directories under the XDG config, data, cache, and state roots. Set `LATTICE_WORKSPACE` to select a workspace name. Current ingestion accepts SharpHound collection format versions 5 and 6 category JSON files (`*_users.json`, `*_groups.json`, `*_computers.json`, `*_domains.json`, `*_ous.json`, `*_gpos.json`) or ZIP archives containing category files. The importer stores IDs, names, object types, `PrimaryGroupSID` assignments, OU/GPO structural scope (`Links`, `ChildObjects`, `blocksinheritance`), domain `Trusts`, direct group membership, typed computer `AdminTo`, `CanRDP`, `ExecuteDCOM`, `CanPSRemote`, and `HasSession` evidence, constrained and resource-based delegation observations (`AllowedToDelegate` and `AllowedToAct`), and selected typed ACL evidence (`GenericAll`, `GenericWrite`, `WriteDacl`, `WriteOwner`, `ForceChangePassword`, `AllExtendedRights`, `GetChanges`, and `GetChangesAll`); other attributes, including secret-bearing values, are discarded. All supported review rules produce qualified leads without claiming effective access or a validated attack path; `LATTICE-AD-PRIMARY-GROUP-PRIV-001` surfaces privileged primary-group assignments, `LATTICE-AD-GPO-LINK-SCOPE-001` surfaces GPO links targeting domains or privileged OUs, and `LATTICE-AD-DOMAIN-TRUST-001` surfaces cross-domain trust metadata with explicit uncertainty when fields are omitted. Import records a SHA-256 source identity and per-category manifest in `collection.json`; raw source records are not persisted because they can contain secrets. Use `lattice inspect` to see imported categories, missing core coverage, source identity, and snapshot limitations. Effective GPO/WMI/RSOP evaluation, ADCS, effective token construction, live trust enforcement, and effective ACL analysis remain unsupported; observed records outside implemented rule scope are reported explicitly rather than silently ignored.
+Lattice can create a user-owned workspace under `$XDG_DATA_HOME/lattice/workspaces/default` (or `~/.local/share/lattice/workspaces/default`) and private application directories under the XDG config, data, cache, and state roots. Set `LATTICE_WORKSPACE` to select a workspace name. Current ingestion accepts SharpHound collection format versions 5 and 6 directories, category JSON files (`*_users.json`, `*_groups.json`, `*_computers.json`, `*_domains.json`, `*_ous.json`, `*_gpos.json`), or ZIP archives containing category files. The importer stores IDs, names, object types, `PrimaryGroupSID` assignments, OU/GPO structural scope (`Links`, `ChildObjects`, `blocksinheritance`), domain `Trusts`, direct group membership, typed computer `AdminTo`, `CanRDP`, `ExecuteDCOM`, `CanPSRemote`, and `HasSession` evidence, constrained and resource-based delegation observations (`AllowedToDelegate` and `AllowedToAct`), and selected typed ACL evidence (`GenericAll`, `GenericWrite`, `WriteDacl`, `WriteOwner`, `ForceChangePassword`, `AllExtendedRights`, `GetChanges`, and `GetChangesAll`); other attributes, including secret-bearing values, are discarded. All supported review rules produce qualified leads without claiming effective access or a validated attack path; `LATTICE-AD-PRIMARY-GROUP-PRIV-001` surfaces privileged primary-group assignments, `LATTICE-AD-GPO-LINK-SCOPE-001` surfaces GPO links targeting domains or privileged OUs, and `LATTICE-AD-DOMAIN-TRUST-001` surfaces cross-domain trust metadata with explicit uncertainty when fields are omitted. Import records a SHA-256 source identity and per-category manifest in `collection.json`; raw source records are not persisted because they can contain secrets. Use `lattice inspect` to see imported categories, missing core coverage, source identity, and snapshot limitations. Effective GPO/WMI/RSOP evaluation, ADCS, effective token construction, live trust enforcement, and effective ACL analysis remain unsupported; observed records outside implemented rule scope are reported explicitly rather than silently ignored.
 
 ```bash
 lattice init
