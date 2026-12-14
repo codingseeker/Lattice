@@ -178,17 +178,41 @@ working-tree changes; no commit, tag, push, or publication was performed.
   with authored synthetic labels, not independent ground truth.
 - **Live ingest:** bloodHound CE ingest remains unverified; the `export` adapter
   is still export-only and offline.
-- **Per-finding coverage:** this section records the remediation set as a whole.
-  P0 items LAT-AUD-001/002/005/014 and provenance item LAT-AUD-003 are explicitly
-  named as resolved. This repository does not contain a per-ID disposition table
-  for the remaining findings, so the external audit record must be attached or
-  the missing per-ID dispositions added before this checklist is used as release
-  evidence.
-- **Status:** P0 (LAT-AUD-001/002/005/014) and provenance (LAT-AUD-003)
-  resolved; remaining findings addressed or explicitly dispositioned. Milestone
-  1.1 is complete at engineering validation, subject to the residual risks and
-  the uncommitted working-tree state recorded in the final report. This does not
-  certify a release and does not by itself authorize Milestone 2.
+- **Per-finding coverage:** the table below records every LAT-AUD identifier.
+  `RESOLVED` means the repository records a completed remediation; `DEFERRED`
+  and `ACCEPTED` are reserved for explicit owner decisions. `NEEDS AUDIT SOURCE`
+  means no original finding text, severity, or disposition exists in this
+  repository or its commit history, so no status is asserted.
+- **Status:** P0 (LAT-AUD-001/002/005/014) and provenance (LAT-AUD-003) are
+  recorded as resolved. The remaining identifiers cannot be confirmed from this
+  repository and require the external audit source. Milestone 1.1 is complete at
+  engineering validation only for the recorded items; this does not certify a
+  release and does not by itself authorize Milestone 2.
+
+### LAT-AUD per-ID dispositions
+
+Last reviewed: 2026-12-14, against commits `b5451bc..355dd0e`, `docs/`, tests,
+and the complete commit history.
+
+| ID | Status | Evidence / commit or test reference | Rationale |
+| --- | --- | --- | --- |
+| LAT-AUD-001 | RESOLVED | M1.1 record in this checklist; remediation in `b5451bc`; acceptance coverage in `029fa72` (`tests/test_release_remediation.py`). | Named as a resolved P0 item. Original audit text is not in the repository, so the finding description remains **NEEDS AUDIT SOURCE**. |
+| LAT-AUD-002 | RESOLVED | M1.1 record; `b5451bc`; `029fa72`. | Named as a resolved P0 item. Finding description: **NEEDS AUDIT SOURCE**. |
+| LAT-AUD-003 | RESOLVED | M1.1 record; provenance implementation in `b5451bc`; manifest and comparison fingerprint tests in `029fa72` (`test_import_manifest_verifies_source_identity`, `test_compare_exposes_content_fingerprints`). | Named as the resolved provenance item. Finding description: **NEEDS AUDIT SOURCE**. |
+| LAT-AUD-004 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
+| LAT-AUD-005 | RESOLVED | M1.1 record; `b5451bc`; `029fa72`. | Named as a resolved P0 item. Finding description: **NEEDS AUDIT SOURCE**. |
+| LAT-AUD-006 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
+| LAT-AUD-007 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
+| LAT-AUD-008 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
+| LAT-AUD-009 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
+| LAT-AUD-010 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
+| LAT-AUD-011 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
+| LAT-AUD-012 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
+| LAT-AUD-013 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
+| LAT-AUD-014 | RESOLVED | M1.1 record; `b5451bc`; `029fa72`. | Named as a resolved P0 item. Finding description: **NEEDS AUDIT SOURCE**. |
+| LAT-AUD-015 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
+| LAT-AUD-016 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
+| LAT-AUD-017 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
 
 ## Milestone 2 — JSON workspace and investigation lifecycle (2026-11-17)
 
