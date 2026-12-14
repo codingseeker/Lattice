@@ -47,6 +47,8 @@ lattice investigation attach INV-... --snapshot SNP-...
 lattice investigation status INV-... --status active --note "Triage started"
 lattice investigation show INV-...
 lattice investigation add-run INV-... RUN-...
+lattice compare SNP-... SNP-... --source S-1-... --target S-1-... --investigation INV-...
+lattice investigation export INV-... --output bundle.json
 ```
 
 Supported statuses are `open`, `active`, and `closed`. Explicit transitions are
@@ -60,6 +62,20 @@ adds an `evidence_attached` event. Attaching the same dataset or snapshot again 
 idempotent. Notes and history are bounded, and status changes are appended rather
 than rewriting earlier entries.
 
+`lattice compare ... --investigation INV-...` records an immutable `comparison`
+analysis run referencing both registered snapshots, attaches both snapshots to
+the investigation, and appends a bounded comparison provenance reference and
+`comparison_recorded` history event to `INV-...`.
+
+`lattice investigation export INV-...` emits a bounded, deterministic JSON
+bundle (`bundle_schema_version: "1.0"`) under the 32 MiB output cap with three
+separate sections: immutable `evidence_references` (dataset, snapshot, run, and
+comparison metadata without copying raw snapshot contents), `derived_findings`
+(re-validated against each snapshot's SHA-256 fingerprint and re-evaluated with
+explicit truncation and omissions), and `analyst_annotations` (finding
+annotations and investigation notes, never altering evidence or derived
+findings).
+
 ## Findings and analyst annotations
 
 Finding annotations remain in `investigations.json` and are keyed by the current
@@ -71,7 +87,8 @@ evidence regardless of analyst disposition.
 
 ## Analysis-run provenance
 
-`lattice report --record-run` and `lattice investigate --record-run` persist a
+`lattice report --record-run`, `lattice investigate --record-run`, and
+`lattice compare ... --investigation INV-...` persist a
 `runs/RUN-*.json` document containing the tool and report schema versions, the
 canonical input fingerprint, dataset and snapshot references when the input is a
 registered workspace dataset, the analysis configuration, rule versions, result

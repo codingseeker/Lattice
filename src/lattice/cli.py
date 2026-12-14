@@ -1,6 +1,7 @@
 """Command-line entry point for Lattice."""
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -8,12 +9,23 @@ import stat
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import typer
 
 from lattice import __version__
 from lattice.analysis import AnalysisError, AnalysisMode, analyze_paths
+from lattice.bundle import BundleError, build_investigation_bundle, serialize_bundle
 from lattice.casework import CaseworkError, annotate_finding, read_casework
+from lattice.cli_json import (
+    analysis_document,
+    finding_detail_document,
+    finding_summary_document,
+    findings_document,
+    rules_list_document,
+    rules_show_document,
+    validation_document,
+)
 from lattice.findings import (
     AnalysisReport,
     Finding,
@@ -43,6 +55,7 @@ from lattice.lifecycle import (
     discard_snapshot,
     get_dataset,
     get_snapshot,
+    link_comparison_to_investigation,
     list_datasets,
     list_investigations,
     list_runs,
@@ -87,7 +100,12 @@ from lattice.rules import (
     list_rules,
 )
 from lattice.sharphound import SharpHoundError, import_collection
-from lattice.temporal import SnapshotComparisonError, compare_snapshots, serialize_comparison
+from lattice.temporal import (
+    COMPARISON_SCHEMA_VERSION,
+    SnapshotComparisonError,
+    compare_snapshots,
+    serialize_comparison,
+)
 from lattice.workspace import (
     WorkspaceError,
     atomic_write,
@@ -120,7 +138,18 @@ app.add_typer(run_app, name="run")
 
 def _emit_json(value: object) -> None:
     """Write deterministic, ASCII-safe machine-readable JSON to standard output."""
-    typer.echo(json.dumps(value, ensure_ascii=True, sort_keys=True, indent=2))
+    typer.echo(json.dumps(value, ensure_ascii=True, sort_keys=True, indent=2, allow_nan=False))
+
+
+# Set by the root callback on every invocation. A CLI process handles one
+# command, and each CliRunner invocation re-enters the callback, so this cannot
+# leak the previous invocation's mode into the next result.
+_JSON_OUTPUT = False
+
+
+def _json_requested(local: bool = False) -> bool:
+    """Return whether JSON output was requested globally or for this command."""
+    return local or _JSON_OUTPUT
 
 
 def _lifecycle_error(exc: BaseException) -> None:
@@ -131,7 +160,11 @@ def _lifecycle_error(exc: BaseException) -> None:
 @rules_app.command("list")
 def rules_list() -> None:
     """List the versioned rules currently implemented by Lattice."""
-    for rule in list_rules():
+    rules = tuple(list_rules())
+    if _json_requested():
+        _emit_json(rules_list_document(rules))
+        return
+    for rule in rules:
         typer.echo(f"{rule.rule_id} v{rule.version} — {rule.title}")
 
 
@@ -142,6 +175,9 @@ def rules_show(rule_id: str) -> None:
     if rule is None:
         typer.echo("ERROR: unknown rule ID; use lattice rules list", err=True)
         raise typer.Exit(code=2)
+    if _json_requested():
+        _emit_json(rules_show_document(rule))
+        return
     typer.echo(f"{rule.rule_id} v{rule.version}: {rule.title}")
     typer.echo(f"Relationship: {rule.direction} via {rule.relationship_type}")
     typer.echo(f"Object types: {', '.join(rule.source_types)} -> {rule.target_type}")
@@ -232,6 +268,9 @@ def init(name: str = typer.Option("default", "--name")) -> None:
     except WorkspaceError as exc:
         typer.echo(f"ERROR: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
+    if _json_requested():
+        _emit_json({"command": "init", "initialized": True, "path": str(path)})
+        return
     typer.echo(_escape_terminal_text(f"Initialized private workspace at {path}"))
 
 
@@ -243,6 +282,9 @@ def status() -> None:
     except WorkspaceError as exc:
         typer.echo(f"ERROR: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
+    if _json_requested():
+        _emit_json({"command": "status", **info})
+        return
     typer.echo(f"Workspace: {info['path']}")
     typer.echo(f"Initialized: {'yes' if info['initialized'] else 'no'}")
     datasets = info["datasets"]
@@ -261,6 +303,11 @@ def doctor() -> None:
     except WorkspaceError as exc:
         typer.echo(f"ERROR: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
+    if _json_requested():
+        _emit_json({"command": "doctor", "ok": not issues, "issues": list(issues)})
+        if issues:
+            raise typer.Exit(code=2)
+        return
     if issues:
         for issue in issues:
             typer.echo(f"ISSUE: {_escape_terminal_text(issue)}")
@@ -301,7 +348,7 @@ def import_data(
         try:
             atomic_write(destination / "dataset.json", imported.dataset.model_dump(mode="json"))
             atomic_write(destination / "collection.json", imported.metadata)
-            register_snapshot(
+            dataset_id, snapshot_id = register_snapshot(
                 root,
                 dataset_name=logical_name,
                 directory=dataset_name,
@@ -323,6 +370,18 @@ def import_data(
     except (SharpHoundError, WorkspaceError, LifecycleError, OSError) as exc:
         typer.echo(f"ERROR: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
+    if _json_requested():
+        _emit_json(
+            {
+                "command": "import",
+                "dataset": dataset_name,
+                "dataset_id": dataset_id,
+                "snapshot_id": snapshot_id,
+                "objects": len(imported.dataset.objects),
+                "relationships": len(imported.dataset.relationships),
+            }
+        )
+        return
     typer.echo(
         f"Imported {len(imported.dataset.objects)} objects and "
         f"{len(imported.dataset.relationships)} relationships as {dataset_name}."
@@ -377,11 +436,58 @@ def inspect(dataset: str | None = None) -> None:
         if isinstance(categories_value, str)
         else set()
     )
-    available = ", ".join(sorted(categories)) or "none"
-    missing = ", ".join(sorted({"users", "groups", "computers", "domains"} - categories)) or "none"
+    categories_list = sorted(categories)
+    missing_list = sorted({"users", "groups", "computers", "domains"} - categories)
+    available = ", ".join(categories_list) or "none"
+    missing = ", ".join(missing_list) or "none"
+    collection_time = collection.get("collected") or "not provided"
+    coverage_value = collection.get("computer_relationship_coverage")
+    try:
+        computer_coverage = json.loads(coverage_value) if isinstance(coverage_value, str) else {}
+    except json.JSONDecodeError:
+        computer_coverage = {}
+    invalid_records = collection.get("invalid_records")
+    unsupported_fields = collection.get("unsupported_fields")
+    if _json_requested():
+        _emit_json(
+            {
+                "command": "inspect",
+                "dataset": selected,
+                "source_format": collection.get("source_format"),
+                "source_version": collection.get("source_version"),
+                "collection_time": collection.get("collected"),
+                "objects": len(dataset_value["objects"]),
+                "relationships": len(dataset_value["relationships"]),
+                "available_categories": categories_list,
+                "missing_categories": missing_list,
+                "snapshot_identity_note": collection.get("snapshot_identity_note"),
+                "snapshot_declared_complete": (
+                    collection.get("lattice_snapshot_complete")
+                    if isinstance(collection.get("lattice_snapshot_complete"), bool)
+                    else None
+                ),
+                "source_sha256": collection.get("source_sha256"),
+                "source_manifest": collection.get("source_manifest"),
+                "source_entries_skipped": collection.get("source_entries_skipped"),
+                "computer_relationship_coverage": (
+                    computer_coverage if isinstance(computer_coverage, dict) else {}
+                ),
+                "invalid_records": (
+                    invalid_records
+                    if isinstance(invalid_records, int) and not isinstance(invalid_records, bool)
+                    else None
+                ),
+                "unsupported_fields": (
+                    unsupported_fields
+                    if isinstance(unsupported_fields, int)
+                    and not isinstance(unsupported_fields, bool)
+                    else None
+                ),
+            }
+        )
+        return
     typer.echo(f"Dataset: {selected}")
     typer.echo(f"Format: {metadata_text('source_format')} v{metadata_text('source_version')}")
-    collection_time = collection.get("collected") or "not provided"
     typer.echo(f"Collection time: {_escape_terminal_text(str(collection_time))}")
     typer.echo(f"Objects: {len(dataset_value['objects'])}")
     typer.echo(f"Relationships: {len(dataset_value['relationships'])}")
@@ -398,11 +504,6 @@ def inspect(dataset: str | None = None) -> None:
         typer.echo(f"Source manifest: {metadata_text('source_manifest', 'unknown')}")
     if "source_entries_skipped" in collection:
         typer.echo(f"Unsupported ZIP entries skipped: {metadata_count('source_entries_skipped')}")
-    coverage_value = collection.get("computer_relationship_coverage")
-    try:
-        computer_coverage = json.loads(coverage_value) if isinstance(coverage_value, str) else {}
-    except json.JSONDecodeError:
-        computer_coverage = {}
     if isinstance(computer_coverage, dict) and computer_coverage:
         typer.echo("Computer relationship collection coverage:")
         for field, counts in sorted(computer_coverage.items()):
@@ -431,8 +532,6 @@ def inspect(dataset: str | None = None) -> None:
                 f"collected, {not_collected_count} not collected, {unknown_count} unknown, "
                 f"{relationship_count} reported relationships, {failure_count} failures"
             )
-    invalid_records = collection.get("invalid_records")
-    unsupported_fields = collection.get("unsupported_fields")
     typer.echo(f"Invalid records/entries skipped: {metadata_count('invalid_records')}")
     typer.echo(f"Unsupported source fields discarded: {metadata_count('unsupported_fields')}")
     if (
@@ -462,7 +561,7 @@ def dataset_list(json_output: bool = typer.Option(False, "--json")) -> None:
         items = list_datasets(workspace_path())
     except (WorkspaceError, LifecycleError) as exc:
         _lifecycle_error(exc)
-    if json_output:
+    if _json_requested(json_output):
         _emit_json({"datasets": items})
         return
     if not items:
@@ -488,7 +587,7 @@ def dataset_show(
         resolved = resolve_dataset(workspace_path(), identifier)
     except (WorkspaceError, LifecycleError) as exc:
         _lifecycle_error(exc)
-    if json_output:
+    if _json_requested(json_output):
         _emit_json({**record, "resolved_snapshot_id": resolved.snapshot_id})
         return
     typer.echo(f"Dataset: {_escape_terminal_text(str(record['name']))}")
@@ -521,7 +620,7 @@ def snapshot_list(
         items = list_snapshots(workspace_path(), dataset=dataset)
     except (WorkspaceError, LifecycleError) as exc:
         _lifecycle_error(exc)
-    if json_output:
+    if _json_requested(json_output):
         _emit_json({"snapshots": items})
         return
     if not items:
@@ -547,7 +646,7 @@ def snapshot_show(
         record = get_snapshot(workspace_path(), identifier)
     except (WorkspaceError, LifecycleError) as exc:
         _lifecycle_error(exc)
-    if json_output:
+    if _json_requested(json_output):
         _emit_json(record)
         return
     typer.echo(f"Snapshot: {record['snapshot_id']}")
@@ -588,7 +687,7 @@ def investigation_create(
         )
     except (WorkspaceError, LifecycleError) as exc:
         _lifecycle_error(exc)
-    if json_output:
+    if _json_requested(json_output):
         _emit_json(record)
         return
     typer.echo(f"Created investigation {record['investigation_id']} ({record['status']}).")
@@ -608,7 +707,7 @@ def investigation_list(
         items = list_investigations(workspace_path(), status=status)
     except (WorkspaceError, LifecycleError) as exc:
         _lifecycle_error(exc)
-    if json_output:
+    if _json_requested(json_output):
         _emit_json({"investigations": items})
         return
     if not items:
@@ -633,7 +732,7 @@ def investigation_show(
         record = read_investigation(workspace_path(), investigation_id)
     except (WorkspaceError, LifecycleError) as exc:
         _lifecycle_error(exc)
-    if json_output:
+    if _json_requested(json_output):
         _emit_json(record)
         return
     typer.echo(f"Investigation: {record['investigation_id']}")
@@ -656,6 +755,15 @@ def investigation_show(
     typer.echo(f"Analysis runs: {len(record['run_ids'])}")
     for run_id in record["run_ids"]:
         typer.echo(f"  {run_id}")
+    comparisons = record.get("comparisons", [])
+    typer.echo(f"Comparisons: {len(comparisons)}")
+    for comparison in comparisons:
+        typer.echo(
+            _escape_terminal_text(
+                f"  {comparison['run_id']}: "
+                f"{comparison['before_snapshot_id']} -> {comparison['after_snapshot_id']}"
+            )
+        )
     for note in record["notes"]:
         suffix = f" by {note['by']}" if note.get("by") else ""
         typer.echo(_escape_terminal_text(f"Note ({note['at']}{suffix}): {note['text']}"))
@@ -688,7 +796,7 @@ def investigation_attach(
         )
     except (WorkspaceError, LifecycleError) as exc:
         _lifecycle_error(exc)
-    if json_output:
+    if _json_requested(json_output):
         _emit_json(record)
         return
     typer.echo(
@@ -716,7 +824,7 @@ def investigation_status(
         )
     except (WorkspaceError, LifecycleError) as exc:
         _lifecycle_error(exc)
-    if json_output:
+    if _json_requested(json_output):
         _emit_json(record)
         return
     typer.echo(f"{record['investigation_id']} is now {record['status']}.")
@@ -733,10 +841,54 @@ def investigation_add_run(
         record = add_run_to_investigation(workspace_path(), investigation_id, run_id)
     except (WorkspaceError, LifecycleError) as exc:
         _lifecycle_error(exc)
-    if json_output:
+    if _json_requested(json_output):
         _emit_json(record)
         return
     typer.echo(f"{record['investigation_id']} now references {len(record['run_ids'])} run(s).")
+
+
+@investigation_app.command("export")
+def investigation_export(
+    investigation_id: str,
+    output: str | None = typer.Option(None, "--output", "-o"),
+    force: bool = typer.Option(False, "--force"),
+    max_findings: int = typer.Option(5_000, "--max-findings", min=1, max=5_000),
+) -> None:
+    """Write a bounded bundle that keeps evidence, findings, and annotations separate."""
+    if force and output is None:
+        typer.echo("ERROR: --force requires --output", err=True)
+        raise typer.Exit(code=2)
+    try:
+        bundle = build_investigation_bundle(
+            workspace_path(), investigation_id, max_findings=max_findings
+        )
+        content = serialize_bundle(bundle)
+        if output is None:
+            typer.echo(content, nl=False)
+            return
+        written = write_report_content(content, output, overwrite=force)
+    except (
+        BundleError,
+        LifecycleError,
+        ReportSizeError,
+        ReportWriteError,
+        WorkspaceError,
+        OSError,
+    ) as exc:
+        typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    if _json_requested():
+        _emit_json(
+            {
+                "command": "investigation_export",
+                "investigation_id": investigation_id,
+                "path": str(written),
+                "finding_count": bundle["derived_findings"]["finding_count"],
+                "truncated": bundle["derived_findings"]["truncated"],
+            }
+        )
+        return
+    typer.echo(_escape_terminal_text(f"Wrote investigation bundle to {written}"))
 
 
 @run_app.command("list")
@@ -749,16 +901,25 @@ def run_list(
         items = list_runs(workspace_path(), dataset=dataset)
     except (WorkspaceError, LifecycleError) as exc:
         _lifecycle_error(exc)
-    if json_output:
+    if _json_requested(json_output):
         _emit_json({"runs": items})
         return
     if not items:
         typer.echo("No analysis runs are recorded.")
         return
     for item in items:
+        source_label = (
+            f"dataset={item['dataset_name']}"
+            if item["dataset_name"]
+            else (
+                f"snapshots={','.join(item['snapshot_ids'])}"
+                if item.get("snapshot_ids")
+                else "dataset=file"
+            )
+        )
         typer.echo(
             _escape_terminal_text(
-                f"{item['run_id']}  {item['kind']}  dataset={item['dataset_name'] or 'file'}  "
+                f"{item['run_id']}  {item['kind']}  {source_label}  "
                 f"reproducibility={item['reproducibility']}"
             )
         )
@@ -842,8 +1003,7 @@ def findings(
     if finding_status not in {None, "open", "accepted-risk", "false-positive"}:
         typer.echo("ERROR: status must be open, accepted-risk, or false-positive", err=True)
         raise typer.Exit(code=2)
-    typer.echo(f"Findings for {selected} ({len(items)} total; annotations never hide evidence):")
-    matches = 0
+    matches: list[tuple[Finding, str, bool]] = []
     for finding in items:
         annotation = annotations.get(finding.finding_id, {})
         current_status, expired = _annotation_status(annotation)
@@ -853,7 +1013,31 @@ def findings(
             continue
         if finding_status is not None and current_status != finding_status:
             continue
-        matches += 1
+        matches.append((finding, current_status, expired))
+    if _json_requested():
+        _emit_json(
+            findings_document(
+                dataset=selected,
+                findings=[
+                    finding_summary_document(
+                        finding, status=current_status, suppression_expired=expired
+                    )
+                    for finding, current_status, expired in matches
+                ],
+                total=len(items),
+                unmodeled=unmodeled,
+                filters={
+                    "severity": severity,
+                    "confidence": confidence,
+                    "object": object_id,
+                    "rule": rule_id,
+                    "status": finding_status,
+                },
+            )
+        )
+        return
+    typer.echo(f"Findings for {selected} ({len(items)} total; annotations never hide evidence):")
+    for finding, current_status, expired in matches:
         suffix = " (suppression expired)" if expired else ""
         typer.echo(
             _escape_terminal_text(
@@ -905,6 +1089,17 @@ def show(
         raise typer.Exit(code=2)
     annotation = state["annotations"].get(finding_id, {})
     current_status, expired = _annotation_status(annotation)
+    if _json_requested():
+        _emit_json(
+            finding_detail_document(
+                finding,
+                dataset=selected,
+                annotation=annotation,
+                status=current_status,
+                suppression_expired=expired,
+            )
+        )
+        return
     typer.echo(f"Finding: {finding.finding_id}")
     typer.echo(f"Dataset: {selected}")
     typer.echo(f"Title: {_escape_terminal_text(finding.title)}")
@@ -988,6 +1183,16 @@ def annotate(
     except (WorkspaceError, LifecycleError, CaseworkError, FindingGenerationError) as exc:
         typer.echo(f"ERROR: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
+    if _json_requested():
+        _emit_json(
+            {
+                "command": "annotate",
+                "finding_id": finding_id,
+                "status": result.get("status", "open"),
+                "annotation": result,
+            }
+        )
+        return
     typer.echo(f"Updated {finding_id}: {result['status']}. Evidence and reports remain unchanged.")
 
 
@@ -995,6 +1200,11 @@ def annotate(
 def validate(input_file: str) -> None:
     """Validate a local JSON dataset, or standard input when PATH is ``-``."""
     result = _parse_cli_input(input_file)
+    if _json_requested():
+        _emit_json(validation_document(result))
+        if not result.valid or result.data is None:
+            raise typer.Exit(code=2)
+        return
     _emit_validation_diagnostics(result)
     if not result.valid or result.data is None:
         raise typer.Exit(code=2)
@@ -1018,6 +1228,15 @@ def graph_summary(input_file: str) -> None:
     except GraphBuildError as exc:
         typer.echo(f"ERROR [graph_build_error]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
+    if _json_requested():
+        _emit_json(
+            {
+                "command": "graph",
+                "nodes": graph.number_of_nodes(),
+                "relationships": graph.number_of_edges(),
+            }
+        )
+        return
     typer.echo(
         f"Normalized graph built: {graph.number_of_nodes()} nodes, "
         f"{graph.number_of_edges()} relationships."
@@ -1067,6 +1286,18 @@ def analyze(
         typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
 
+    if _json_requested():
+        _emit_json(
+            analysis_document(
+                result,
+                transitions=transitions,
+                permissions=permissions,
+                computer_relationships=computer_relationships,
+                unconstrained_delegation=unconstrained_delegation,
+                unmodeled=unmodeled,
+            )
+        )
+        return
     typer.echo(
         _escape_terminal_text(
             f"Mode: {AnalysisMode(result.mode).value}; source: {result.source_id}"
@@ -1200,7 +1431,7 @@ def report(
     max_path_length: int = typer.Option(8, "--max-path-length", min=0, max=32),
     max_paths: int = typer.Option(100, "--max-paths", min=1, max=10_000),
     max_expansions: int = typer.Option(100_000, "--max-expansions", min=1, max=1_000_000),
-    report_format: str = typer.Option("html", "--format"),
+    report_format: str | None = typer.Option(None, "--format"),
     include_identifiers: bool = typer.Option(False, "--include-identifiers"),
     output: str | None = typer.Option(None, "--output", "-o"),
     force: bool = typer.Option(False, "--force"),
@@ -1210,6 +1441,10 @@ def report(
 ) -> None:
     """Create an evidence-linked report in one or more local formats."""
     all_formats = ["html", "pdf", "md", "json", "csv", "svg"]
+    if report_format is None:
+        # Global --json selects the existing JSON renderer unless the operator
+        # explicitly chooses another format.
+        report_format = "json" if _JSON_OUTPUT else "html"
     formats = all_formats if report_format == "all" else report_format.split(",")
     allowed_formats = {"terminal", *all_formats}
     if (
@@ -1313,6 +1548,16 @@ def report(
         except ReportWriteError as exc:
             typer.echo(f"ERROR [ReportWriteError]: {_escape_terminal_text(str(exc))}", err=True)
             raise typer.Exit(code=2) from exc
+        if _json_requested():
+            _emit_json(
+                {
+                    "command": "report",
+                    "format": formats[0],
+                    "path": str(written),
+                    "finding_count": output_report.summary.finding_count,
+                }
+            )
+            return
         typer.echo(_escape_terminal_text(f"Wrote {formats[0]} report to {written}"))
         return
 
@@ -1339,6 +1584,16 @@ def report(
     except (ReportWriteError, WorkspaceError, OSError) as exc:
         typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
+    if _json_requested():
+        _emit_json(
+            {
+                "command": "report",
+                "formats": [kind for kind, _ in output_paths],
+                "paths": [str(path) for _, path in output_paths],
+                "finding_count": output_report.summary.finding_count,
+            }
+        )
+        return
     for written in written_paths:
         typer.echo(_escape_terminal_text(f"Wrote report to {written}"))
 
@@ -1353,6 +1608,12 @@ def compare(
     max_path_length: int = typer.Option(8, "--max-path-length", min=0, max=32),
     max_paths: int = typer.Option(100, "--max-paths", min=1, max=10_000),
     max_expansions: int = typer.Option(100_000, "--max-expansions", min=1, max=1_000_000),
+    investigation_id: str | None = typer.Option(
+        None,
+        "--investigation",
+        help="Link this comparison to an existing INV-* investigation with provenance.",
+    ),
+    by: str | None = typer.Option(None, "--by", help="Optional analyst identity."),
     output: str | None = typer.Option(None, "--output", "-o"),
     force: bool = typer.Option(False, "--force"),
 ) -> None:
@@ -1384,11 +1645,40 @@ def compare(
             max_paths=max_paths,
             max_expansions=max_expansions,
         )
+        if investigation_id is not None:
+            if output is not None and not force and Path(output).exists():
+                raise ReportWriteError("refusing to overwrite existing output file without --force")
+            comparison = _link_comparison(
+                comparison,
+                investigation_id=investigation_id,
+                before_file=before_file,
+                after_file=after_file,
+                source_id=source_id,
+                target_ids=target_ids,
+                mode=mode,
+                max_path_length=max_path_length,
+                max_paths=max_paths,
+                max_expansions=max_expansions,
+                by=by,
+            )
         content = serialize_comparison(comparison)
         if output is None:
             typer.echo(content, nl=False)
         else:
             written = write_report_content(content, output, overwrite=force)
+            if _json_requested():
+                linked = comparison.get("investigation")
+                _emit_json(
+                    {
+                        "command": "compare",
+                        "path": str(written),
+                        "investigation_id": (
+                            linked.get("investigation_id") if isinstance(linked, dict) else None
+                        ),
+                        "run_id": linked.get("run_id") if isinstance(linked, dict) else None,
+                    }
+                )
+                return
             typer.echo(_escape_terminal_text(f"Wrote comparison report to {written}"))
     except (
         SnapshotComparisonError,
@@ -1396,12 +1686,139 @@ def compare(
         GraphBuildError,
         FindingGenerationError,
         ReportSizeError,
+        LifecycleError,
+        WorkspaceError,
     ) as exc:
         typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
     except ReportWriteError as exc:
         typer.echo(f"ERROR [ReportWriteError]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
+
+
+def _link_comparison(
+    comparison: dict[str, Any],
+    *,
+    investigation_id: str,
+    before_file: str,
+    after_file: str,
+    source_id: str,
+    target_ids: list[str],
+    mode: str,
+    max_path_length: int,
+    max_paths: int,
+    max_expansions: int,
+    by: str | None,
+) -> dict[str, Any]:
+    """Record a comparison run and link both snapshots to an investigation."""
+    root = workspace_path()
+    # Fail before writing a run when the investigation itself is unavailable.
+    read_investigation(root, investigation_id)
+    before_ref = dataset_reference(root, before_file)
+    after_ref = dataset_reference(root, after_file)
+    if before_ref is None or after_ref is None:
+        raise SnapshotComparisonError(
+            "--investigation requires registered dataset or snapshot inputs on both sides"
+        )
+    if before_ref.snapshot_id == after_ref.snapshot_id:
+        raise SnapshotComparisonError(
+            "--investigation requires two distinct snapshots; use snapshot IDs (SNP-...) "
+            "when comparing snapshots of the same dataset"
+        )
+    compatibility = comparison.get("compatibility")
+    if not isinstance(compatibility, dict):
+        raise SnapshotComparisonError("comparison output has no compatibility block")
+    before_snapshot = compatibility.get("before_snapshot")
+    after_snapshot = compatibility.get("after_snapshot")
+    if not isinstance(before_snapshot, dict) or not isinstance(after_snapshot, dict):
+        raise SnapshotComparisonError("comparison output has no snapshot provenance")
+    before_fingerprint = str(before_snapshot.get("fingerprint"))
+    after_fingerprint = str(after_snapshot.get("fingerprint"))
+    reproducible = (
+        before_ref.input_fingerprint == before_fingerprint
+        and after_ref.input_fingerprint == after_fingerprint
+    )
+    combined = hashlib.sha256(
+        (
+            f"{before_ref.snapshot_id}:{before_fingerprint}:"
+            f"{after_ref.snapshot_id}:{after_fingerprint}"
+        ).encode()
+    ).hexdigest()
+    configuration = {
+        "source_id": source_id,
+        "target_ids": list(target_ids),
+        "mode": mode,
+        "max_path_length": max_path_length,
+        "max_paths": max_paths,
+        "max_expansions": max_expansions,
+    }
+    node_changes = comparison.get("nodes")
+    relationship_changes = comparison.get("relationships")
+    finding_changes = comparison.get("finding_changes")
+    run = record_analysis_run(
+        root,
+        kind="comparison",
+        document=comparison,
+        report_schema_version=COMPARISON_SCHEMA_VERSION,
+        input_fingerprint=combined,
+        dataset=None,
+        datasets=[before_ref, after_ref],
+        analysis_configuration=configuration,
+        result_summary={
+            "compatibility": compatibility.get("status"),
+            "node_changes": (
+                len(node_changes.get("changes", []))
+                if isinstance(node_changes, dict) and isinstance(node_changes.get("changes"), list)
+                else 0
+            ),
+            "relationship_changes": (
+                len(relationship_changes.get("changes", []))
+                if isinstance(relationship_changes, dict)
+                and isinstance(relationship_changes.get("changes"), list)
+                else 0
+            ),
+            "finding_changes_added": (
+                len(finding_changes.get("added", []))
+                if isinstance(finding_changes, dict)
+                and isinstance(finding_changes.get("added"), list)
+                else 0
+            ),
+            "finding_changes_removed": (
+                len(finding_changes.get("removed", []))
+                if isinstance(finding_changes, dict)
+                and isinstance(finding_changes.get("removed"), list)
+                else 0
+            ),
+        },
+        rule_versions={},
+        reproducible=reproducible,
+        tool_version=__version__,
+    )
+    attach_to_investigation(root, investigation_id, snapshot=before_ref.snapshot_id, by=by)
+    attach_to_investigation(root, investigation_id, snapshot=after_ref.snapshot_id, by=by)
+    reference = {
+        "run_id": run["run_id"],
+        "before_snapshot_id": before_ref.snapshot_id,
+        "after_snapshot_id": after_ref.snapshot_id,
+        "before_fingerprint": before_fingerprint,
+        "after_fingerprint": after_fingerprint,
+        "comparison_schema_version": COMPARISON_SCHEMA_VERSION,
+        "created_at": run["created_at"],
+        "analysis_configuration": configuration,
+    }
+    link_comparison_to_investigation(root, investigation_id, reference=reference, by=by)
+    return {
+        **comparison,
+        "investigation": {
+            "investigation_id": investigation_id,
+            "run_id": run["run_id"],
+            "before_snapshot_id": before_ref.snapshot_id,
+            "after_snapshot_id": after_ref.snapshot_id,
+            "before_fingerprint": before_fingerprint,
+            "after_fingerprint": after_fingerprint,
+            "reproducibility_status": run["reproducibility"]["status"],
+        },
+    }
 
 
 @app.command()
@@ -1476,6 +1893,18 @@ def investigate(
             typer.echo(content, nl=False)
         else:
             written = write_report_content(content, output, overwrite=force)
+            if _json_requested():
+                _emit_json(
+                    {
+                        "command": "investigate",
+                        "path": str(written),
+                        "finding_count": investigation_report["analysis_report"]["summary"][
+                            "finding_count"
+                        ],
+                        "case_count": len(investigation_report["cases"]),
+                    }
+                )
+                return
             typer.echo(_escape_terminal_text(f"Wrote investigation report to {written}"))
     except (
         AnalysisError,
@@ -1527,6 +1956,17 @@ def export(
         typer.echo(f"ERROR [ReportWriteError]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
     dataset = validation.data
+    if _json_requested():
+        _emit_json(
+            {
+                "command": "export",
+                "format": "opengraph",
+                "path": str(written),
+                "nodes": len(dataset.objects),
+                "edges": len(dataset.relationships),
+            }
+        )
+        return
     typer.echo(
         _escape_terminal_text(
             f"OpenGraph export ({len(dataset.objects)} nodes, "
@@ -1536,10 +1976,23 @@ def export(
 
 
 @app.callback()
-def _main(context: typer.Context, version: bool = False) -> None:
+def _main(
+    context: typer.Context,
+    version: bool = False,
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit one deterministic machine-readable JSON document on success.",
+    ),
+) -> None:
     """Show help when no command is selected or print the package version."""
+    global _JSON_OUTPUT
+    _JSON_OUTPUT = json_output
     if version:
-        typer.echo(f"Lattice {__version__}")
+        if json_output:
+            _emit_json({"command": "version", "version": __version__})
+        else:
+            typer.echo(f"Lattice {__version__}")
         raise typer.Exit()
     if context.invoked_subcommand is None:
         typer.echo(context.get_help())

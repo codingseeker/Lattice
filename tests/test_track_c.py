@@ -1,0 +1,629 @@
+"""Tests for Phase 2 Track C: global --json, comparison linking, and export bundles."""
+
+from __future__ import annotations
+
+import json
+import zipfile
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+import lattice.bundle as bundle_module
+from lattice import __version__
+from lattice.cli import app
+from lattice.lifecycle import LifecycleError, check_lifecycle
+
+USER_ID = "S-1-5-21-100-200-300-1001"
+USER_TWO_ID = "S-1-5-21-100-200-300-1002"
+GROUP_ID = "S-1-5-21-100-200-300-512"
+COMPUTER_ID = "S-1-5-21-100-200-300-2001"
+
+
+def _environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        monkeypatch.setenv(key, str(tmp_path / key))
+
+
+def _write_collection(
+    tmp_path: Path,
+    name: str,
+    *,
+    extra_user: bool = False,
+    delegated: bool = False,
+    group_session: bool = False,
+) -> Path:
+    archive_path = tmp_path / name
+    stem = Path(name).stem
+    users: list[dict[str, object]] = [
+        {
+            "ObjectIdentifier": USER_ID,
+            "ObjectType": "user",
+            "Properties": {
+                "name": "alice@example.test",
+                "unconstraineddelegation": delegated,
+            },
+        }
+    ]
+    if extra_user:
+        users.append(
+            {
+                "ObjectIdentifier": USER_TWO_ID,
+                "ObjectType": "user",
+                "Properties": {"name": "bob@example.test"},
+            }
+        )
+    members: list[dict[str, object]] = [{"MemberId": USER_ID, "MemberType": "User"}]
+    if extra_user:
+        members.append({"MemberId": USER_TWO_ID, "MemberType": "User"})
+    groups = [
+        {
+            "ObjectIdentifier": GROUP_ID,
+            "ObjectType": "group",
+            "Properties": {"name": "DOMAIN ADMINS@EXAMPLE.TEST"},
+            "Members": members,
+        }
+    ]
+    computers: list[dict[str, object]] = [
+        {
+            "ObjectIdentifier": COMPUTER_ID,
+            "ObjectType": "computer",
+            "Properties": {"name": "SRV01@EXAMPLE.TEST"},
+            "Sessions": (
+                {
+                    "Collected": True,
+                    "Results": [
+                        {
+                            "UserSID": GROUP_ID,
+                            "UserType": "Group",
+                            "ComputerSID": COMPUTER_ID,
+                        }
+                    ],
+                }
+                if group_session
+                else {"Collected": True, "Results": []}
+            ),
+        }
+    ]
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr(
+            f"{stem}_users.json",
+            json.dumps({"meta": {"type": "users", "version": 6}, "data": users}),
+        )
+        archive.writestr(
+            f"{stem}_groups.json",
+            json.dumps({"meta": {"type": "groups", "version": 6}, "data": groups}),
+        )
+        archive.writestr(
+            f"{stem}_computers.json",
+            json.dumps({"meta": {"type": "computers", "version": 6}, "data": computers}),
+        )
+    return archive_path
+
+
+def _setup_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[CliRunner, Path]:
+    _environment(tmp_path, monkeypatch)
+    runner = CliRunner()
+    init_res = runner.invoke(app, ["--json", "init"])
+    assert init_res.exit_code == 0, init_res.output
+    assert json.loads(init_res.stdout)["command"] == "init"
+    return runner, tmp_path / "XDG_DATA_HOME" / "lattice" / "workspaces" / "default"
+
+
+def test_global_json_mode_across_cli_commands_and_non_leakage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, root = _setup_workspace(tmp_path, monkeypatch)
+    fixture = Path("fixtures/synthetic/valid.json").resolve()
+
+    version_res = runner.invoke(app, ["--json", "--version"])
+    assert version_res.exit_code == 0
+    assert json.loads(version_res.stdout) == {"command": "version", "version": __version__}
+
+    rules_res = runner.invoke(app, ["--json", "rules", "list"])
+    assert rules_res.exit_code == 0
+    rules_doc = json.loads(rules_res.stdout)
+    assert rules_doc["command"] == "rules_list"
+    assert len(rules_doc["rules"]) >= 1
+
+    # Confirm global --json state never leaks into a subsequent normal invocation.
+    human_rules = runner.invoke(app, ["rules", "list"])
+    assert human_rules.exit_code == 0
+    assert "LATTICE-AD-" in human_rules.stdout
+    assert not human_rules.stdout.lstrip().startswith("{")
+
+    rule_show = runner.invoke(app, ["--json", "rules", "show", "LATTICE-AD-MEMBERSHIP-PRIV-001"])
+    assert rule_show.exit_code == 0
+    assert json.loads(rule_show.stdout)["rule"]["rule_id"] == "LATTICE-AD-MEMBERSHIP-PRIV-001"
+
+    bad_rule = runner.invoke(app, ["--json", "rules", "show", "NO-SUCH-RULE"])
+    assert bad_rule.exit_code == 2
+
+    status_res = runner.invoke(app, ["--json", "status"])
+    assert status_res.exit_code == 0
+    assert json.loads(status_res.stdout)["command"] == "status"
+
+    doctor_ok = runner.invoke(app, ["--json", "doctor"])
+    assert doctor_ok.exit_code == 0
+    assert json.loads(doctor_ok.stdout) == {"command": "doctor", "ok": True, "issues": []}
+
+    archive = _write_collection(tmp_path, "sample.zip", delegated=True, group_session=True)
+    imported = runner.invoke(app, ["--json", "import", str(archive)])
+    assert imported.exit_code == 0, imported.output
+    import_doc = json.loads(imported.stdout)
+    assert import_doc["command"] == "import"
+    assert import_doc["snapshot_id"].startswith("SNP-")
+
+    inspected = runner.invoke(app, ["--json", "inspect"])
+    assert inspected.exit_code == 0, inspected.output
+    inspect_doc = json.loads(inspected.stdout)
+    assert inspect_doc["command"] == "inspect"
+    assert inspect_doc["dataset"] == "sample"
+    assert "users" in inspect_doc["available_categories"]
+
+    ds_list = runner.invoke(app, ["--json", "dataset", "list"])
+    assert ds_list.exit_code == 0
+    assert len(json.loads(ds_list.stdout)["datasets"]) == 1
+
+    ds_show = runner.invoke(app, ["--json", "dataset", "show", "sample"])
+    assert ds_show.exit_code == 0
+    assert json.loads(ds_show.stdout)["name"] == "sample"
+
+    snap_list = runner.invoke(app, ["--json", "snapshot", "list"])
+    assert snap_list.exit_code == 0
+    assert len(json.loads(snap_list.stdout)["snapshots"]) == 1
+
+    snap_show = runner.invoke(app, ["--json", "snapshot", "show", import_doc["snapshot_id"]])
+    assert snap_show.exit_code == 0
+    assert json.loads(snap_show.stdout)["snapshot_id"] == import_doc["snapshot_id"]
+
+    findings_res = runner.invoke(app, ["--json", "findings"])
+    assert findings_res.exit_code == 0, findings_res.output
+    findings_doc = json.loads(findings_res.stdout)
+    assert findings_doc["command"] == "findings"
+    assert findings_doc["finding_count"] >= 2
+    assert len(findings_doc["unmodeled_observations"]) == 1
+    finding_id = findings_doc["findings"][0]["finding_id"]
+
+    show_res = runner.invoke(app, ["--json", "show", finding_id])
+    assert show_res.exit_code == 0, show_res.output
+    show_doc = json.loads(show_res.stdout)
+    assert show_doc["command"] == "show"
+    assert show_doc["finding_id"] == finding_id
+
+    ann_res = runner.invoke(
+        app,
+        [
+            "--json",
+            "annotate",
+            finding_id,
+            "--status",
+            "accepted-risk",
+            "--justification",
+            "Authorized review",
+            "--note",
+            "Reviewed",
+            "--by",
+            "analyst-1",
+        ],
+    )
+    assert ann_res.exit_code == 0, ann_res.output
+    ann_doc = json.loads(ann_res.stdout)
+    assert ann_doc["command"] == "annotate"
+    assert ann_doc["status"] == "accepted-risk"
+
+    val_ok = runner.invoke(app, ["--json", "validate", str(fixture)])
+    assert val_ok.exit_code == 0
+    assert json.loads(val_ok.stdout)["valid"] is True
+
+    bad_file = tmp_path / "bad.json"
+    bad_file.write_text("{not json", encoding="utf-8")
+    val_bad = runner.invoke(app, ["--json", "validate", str(bad_file)])
+    assert val_bad.exit_code == 2
+    assert json.loads(val_bad.stdout)["valid"] is False
+
+    graph_res = runner.invoke(app, ["--json", "graph", str(fixture)])
+    assert graph_res.exit_code == 0
+    graph_doc = json.loads(graph_res.stdout)
+    assert graph_doc["command"] == "graph"
+    assert graph_doc["nodes"] > 0
+
+    analyze_res = runner.invoke(
+        app,
+        ["--json", "analyze", "sample", "--source", USER_ID, "--target", GROUP_ID],
+    )
+    assert analyze_res.exit_code == 0, analyze_res.output
+    analyze_doc = json.loads(analyze_res.stdout)
+    assert analyze_doc["command"] == "analyze"
+    assert len(analyze_doc["unconstrained_delegation"]) == 1
+    assert len(analyze_doc["unmodeled_observations"]) == 1
+    assert len(analyze_doc["paths"]) == 1
+
+    # Report without --format defaults to json under global --json.
+    report_stdout = runner.invoke(
+        app,
+        ["--json", "report", "sample", "--source", USER_ID, "--target", GROUP_ID],
+    )
+    assert report_stdout.exit_code == 0, report_stdout.output
+    assert json.loads(report_stdout.stdout)["report_schema_version"] == "1.4"
+
+    report_out = tmp_path / "report.html"
+    report_file = runner.invoke(
+        app,
+        [
+            "--json",
+            "report",
+            "sample",
+            "--source",
+            USER_ID,
+            "--target",
+            GROUP_ID,
+            "--format",
+            "html",
+            "--output",
+            str(report_out),
+        ],
+    )
+    assert report_file.exit_code == 0, report_file.output
+    assert json.loads(report_file.stdout)["command"] == "report"
+    assert report_out.is_file()
+
+    multi_dir = tmp_path / "multi-reports"
+    report_multi = runner.invoke(
+        app,
+        [
+            "--json",
+            "report",
+            "sample",
+            "--source",
+            USER_ID,
+            "--target",
+            GROUP_ID,
+            "--format",
+            "json,md",
+            "--output",
+            str(multi_dir),
+        ],
+    )
+    assert report_multi.exit_code == 0, report_multi.output
+    assert set(json.loads(report_multi.stdout)["formats"]) == {"json", "md"}
+
+    inv_out = tmp_path / "investigate.json"
+    investigate_res = runner.invoke(
+        app,
+        [
+            "--json",
+            "investigate",
+            "sample",
+            "--source",
+            USER_ID,
+            "--target",
+            GROUP_ID,
+            "--output",
+            str(inv_out),
+        ],
+    )
+    assert investigate_res.exit_code == 0, investigate_res.output
+    assert json.loads(investigate_res.stdout)["command"] == "investigate"
+    assert inv_out.is_file()
+
+    og_out = tmp_path / "opengraph.json"
+    export_res = runner.invoke(app, ["--json", "export", str(fixture), "--output", str(og_out)])
+    assert export_res.exit_code == 0, export_res.output
+    assert json.loads(export_res.stdout)["command"] == "export"
+    assert og_out.is_file()
+
+    # Corrupted workspace still exits 2 and emits JSON diagnostic in doctor --json.
+    (root / "datasets" / "orphan").mkdir(mode=0o700)
+    doctor_bad = runner.invoke(app, ["--json", "doctor"])
+    assert doctor_bad.exit_code == 2
+    doctor_bad_doc = json.loads(doctor_bad.stdout)
+    assert doctor_bad_doc["ok"] is False
+    assert doctor_bad_doc["issues"]
+
+
+def test_compare_links_to_investigation_with_provenance_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, root = _setup_workspace(tmp_path, monkeypatch)
+    snap_one_zip = _write_collection(tmp_path, "snap1.zip", extra_user=False)
+    snap_two_zip = _write_collection(tmp_path, "snap2.zip", extra_user=True)
+
+    imp1 = json.loads(runner.invoke(app, ["--json", "import", str(snap_one_zip)]).stdout)
+    imp2 = json.loads(
+        runner.invoke(app, ["--json", "import", str(snap_two_zip), "--dataset", "snap1"]).stdout
+    )
+    snp1 = imp1["snapshot_id"]
+    snp2 = imp2["snapshot_id"]
+
+    created = json.loads(
+        runner.invoke(
+            app, ["--json", "investigation", "create", "--title", "Temporal diff", "--by", "alice"]
+        ).stdout
+    )
+    inv_id = created["investigation_id"]
+
+    # Self-comparison and unregistered file inputs fail closed without writing runs.
+    self_cmp = runner.invoke(
+        app,
+        [
+            "compare",
+            "snap1",
+            "snap1",
+            "--source",
+            USER_ID,
+            "--target",
+            GROUP_ID,
+            "--investigation",
+            inv_id,
+        ],
+    )
+    assert self_cmp.exit_code == 2
+    assert "two distinct snapshots" in self_cmp.stderr
+    assert json.loads(runner.invoke(app, ["--json", "run", "list"]).stdout)["runs"] == []
+
+    fixture = Path("fixtures/synthetic/valid.json").resolve()
+    unreg_cmp = runner.invoke(
+        app,
+        [
+            "compare",
+            str(fixture),
+            snp2,
+            "--source",
+            USER_ID,
+            "--target",
+            GROUP_ID,
+            "--investigation",
+            inv_id,
+        ],
+    )
+    assert unreg_cmp.exit_code == 2
+    assert "registered dataset or snapshot" in unreg_cmp.stderr
+    assert json.loads(runner.invoke(app, ["--json", "run", "list"]).stdout)["runs"] == []
+
+    # Pre-existing output without --force fails before recording a run.
+    existing_out = tmp_path / "cmp.json"
+    existing_out.write_text("existing", encoding="utf-8")
+    collide_cmp = runner.invoke(
+        app,
+        [
+            "compare",
+            snp1,
+            snp2,
+            "--source",
+            USER_ID,
+            "--target",
+            GROUP_ID,
+            "--investigation",
+            inv_id,
+            "--output",
+            str(existing_out),
+        ],
+    )
+    assert collide_cmp.exit_code == 2
+    assert json.loads(runner.invoke(app, ["--json", "run", "list"]).stdout)["runs"] == []
+
+    # Valid linked comparison writes output, links snapshots & run, and preserves provenance.
+    out_file = tmp_path / "linked-compare.json"
+    linked_res = runner.invoke(
+        app,
+        [
+            "--json",
+            "compare",
+            snp1,
+            snp2,
+            "--source",
+            USER_ID,
+            "--target",
+            GROUP_ID,
+            "--investigation",
+            inv_id,
+            "--by",
+            "alice",
+            "--output",
+            str(out_file),
+        ],
+    )
+    assert linked_res.exit_code == 0, linked_res.output
+    cli_summary = json.loads(linked_res.stdout)
+    assert cli_summary["command"] == "compare"
+    assert cli_summary["investigation_id"] == inv_id
+    run_id = cli_summary["run_id"]
+    assert run_id.startswith("RUN-")
+
+    written_doc = json.loads(out_file.read_text(encoding="utf-8"))
+    assert written_doc["investigation"]["before_snapshot_id"] == snp1
+    assert written_doc["investigation"]["after_snapshot_id"] == snp2
+    assert (
+        written_doc["investigation"]["reproducibility_status"]
+        == "registered_inputs_and_versions_recorded"
+    )
+
+    run_doc = json.loads(runner.invoke(app, ["run", "show", run_id]).stdout)
+    assert run_doc["kind"] == "comparison"
+    assert run_doc["tool_version"] == __version__
+    assert {item["snapshot_id"] for item in run_doc["datasets"]} == {snp1, snp2}
+    assert run_doc["reproducibility"]["input_fingerprint_matches_snapshot"] is True
+
+    run_list = json.loads(
+        runner.invoke(app, ["--json", "run", "list", "--dataset", "snap1"]).stdout
+    )
+    assert [item["run_id"] for item in run_list["runs"]] == [run_id]
+    assert set(run_list["runs"][0]["snapshot_ids"]) == {snp1, snp2}
+
+    inv_human = runner.invoke(app, ["investigation", "show", inv_id])
+    assert inv_human.exit_code == 0
+    assert "Comparisons: 1" in inv_human.stdout
+    assert f"{run_id}: {snp1} -> {snp2}" in inv_human.stdout
+
+    inv_doc = json.loads(runner.invoke(app, ["--json", "investigation", "show", inv_id]).stdout)
+    assert {item["snapshot_id"] for item in inv_doc["snapshots"]} == {snp1, snp2}
+    assert len(inv_doc["comparisons"]) == 1
+    assert inv_doc["comparisons"][0]["run_id"] == run_id
+    assert inv_doc["comparisons"][0]["recorded_by"] == "alice"
+    assert any(event.get("event") == "comparison_recorded" for event in inv_doc["history"])
+
+    assert check_lifecycle(root) == []
+    assert runner.invoke(app, ["doctor"]).exit_code == 0
+
+
+def test_investigation_export_bundle_separation_determinism_and_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, root = _setup_workspace(tmp_path, monkeypatch)
+    snap1_zip = _write_collection(tmp_path, "before.zip", delegated=True, group_session=True)
+    snap2_zip = _write_collection(tmp_path, "after.zip", extra_user=True, delegated=True)
+
+    snp1 = json.loads(runner.invoke(app, ["--json", "import", str(snap1_zip)]).stdout)[
+        "snapshot_id"
+    ]
+    snp2 = json.loads(
+        runner.invoke(app, ["--json", "import", str(snap2_zip), "--dataset", "before"]).stdout
+    )["snapshot_id"]
+
+    inv_id = json.loads(
+        runner.invoke(
+            app, ["--json", "investigation", "create", "--title", "Bundle case", "--by", "alice"]
+        ).stdout
+    )["investigation_id"]
+    assert (
+        runner.invoke(
+            app,
+            [
+                "investigation",
+                "status",
+                inv_id,
+                "--status",
+                "active",
+                "--note",
+                "Initial triage note",
+                "--by",
+                "alice",
+            ],
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app,
+            [
+                "compare",
+                snp1,
+                snp2,
+                "--source",
+                USER_ID,
+                "--target",
+                GROUP_ID,
+                "--investigation",
+                inv_id,
+            ],
+        ).exit_code
+        == 0
+    )
+
+    findings_doc = json.loads(runner.invoke(app, ["--json", "findings"]).stdout)
+    first_finding_id = findings_doc["findings"][0]["finding_id"]
+    assert (
+        runner.invoke(
+            app,
+            [
+                "annotate",
+                first_finding_id,
+                "--status",
+                "false-positive",
+                "--justification",
+                "Test account scope",
+                "--note",
+                "Suppress in triage",
+                "--by",
+                "alice",
+            ],
+        ).exit_code
+        == 0
+    )
+
+    export_one = runner.invoke(app, ["investigation", "export", inv_id])
+    export_two = runner.invoke(app, ["--json", "investigation", "export", inv_id])
+    assert export_one.exit_code == 0, export_one.output
+    assert export_two.exit_code == 0, export_two.output
+    assert export_one.stdout == export_two.stdout
+
+    bundle = json.loads(export_one.stdout)
+    assert bundle["bundle_schema_version"] == "1.0"
+    assert set(bundle) == {
+        "bundle_schema_version",
+        "investigation",
+        "evidence_references",
+        "derived_findings",
+        "analyst_annotations",
+        "limitations",
+    }
+
+    evidence = bundle["evidence_references"]
+    assert len(evidence["datasets"]) == 1
+    assert {item["snapshot_id"] for item in evidence["snapshots"]} == {snp1, snp2}
+    assert len(evidence["comparisons"]) == 1
+    # References must never embed raw snapshot object/relationship arrays.
+    for snap_ref in evidence["snapshots"]:
+        assert "objects" not in snap_ref
+        assert "relationships" not in snap_ref
+
+    derived = bundle["derived_findings"]
+    assert derived["tool_version"] == __version__
+    assert "LATTICE-AD-MEMBERSHIP-PRIV-001" in derived["rule_versions"]
+    assert derived["truncated"] is False
+    assert derived["finding_count"] >= 3
+    assert any(item["finding_id"] == first_finding_id for item in derived["findings"])
+
+    annotations = bundle["analyst_annotations"]
+    assert annotations["count"] == 1
+    assert annotations["annotations"][first_finding_id]["status"] == "false-positive"
+    assert len(annotations["investigation_notes"]) == 1
+    assert annotations["investigation_notes"][0]["text"] == "Initial triage note"
+
+    # Bounded export via --max-findings marks truncation and omissions explicitly.
+    bounded_res = runner.invoke(app, ["investigation", "export", inv_id, "--max-findings", "1"])
+    assert bounded_res.exit_code == 0
+    bounded = json.loads(bounded_res.stdout)
+    assert bounded["derived_findings"]["finding_count"] == 1
+    assert bounded["derived_findings"]["truncated"] is True
+    assert bounded["derived_findings"]["omissions"]
+
+    # --force without --output is rejected; existing output without --force is rejected.
+    force_no_out = runner.invoke(app, ["investigation", "export", inv_id, "--force"])
+    assert force_no_out.exit_code == 2
+
+    out_path = tmp_path / "bundle.json"
+    out_res = runner.invoke(
+        app, ["--json", "investigation", "export", inv_id, "--output", str(out_path)]
+    )
+    assert out_res.exit_code == 0, out_res.output
+    assert json.loads(out_res.stdout)["command"] == "investigation_export"
+    assert out_path.read_text(encoding="utf-8") == export_one.stdout
+
+    no_force = runner.invoke(app, ["investigation", "export", inv_id, "--output", str(out_path)])
+    assert no_force.exit_code == 2
+
+    with_force = runner.invoke(
+        app, ["investigation", "export", inv_id, "--output", str(out_path), "--force"]
+    )
+    assert with_force.exit_code == 0
+
+    # Oversized bundle fails closed via MAX_REPORT_BYTES.
+    monkeypatch.setattr(bundle_module, "MAX_REPORT_BYTES", 100)
+    oversized = runner.invoke(app, ["investigation", "export", inv_id])
+    assert oversized.exit_code == 2
+    assert "ReportSizeError" in oversized.stderr
+
+    # Tampered snapshot dataset fails fingerprint verification fail-closed.
+    monkeypatch.undo()
+    _environment(tmp_path, monkeypatch)
+    dataset_json = root / "datasets" / "before" / "dataset.json"
+    data = json.loads(dataset_json.read_text(encoding="utf-8"))
+    data["metadata"]["tampered"] = True
+    dataset_json.write_text(json.dumps(data), encoding="utf-8")
+    tampered_res = runner.invoke(app, ["investigation", "export", inv_id])
+    assert tampered_res.exit_code == 2
+    assert "fingerprint does not match" in tampered_res.stderr
+    with pytest.raises(LifecycleError):
+        raise LifecycleError("sanity")

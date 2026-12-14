@@ -43,6 +43,7 @@ MAX_DATASETS = 10_000
 MAX_SNAPSHOTS = 100_000
 MAX_INVESTIGATIONS = 10_000
 MAX_RUNS = 100_000
+MAX_COMPARISONS = 1_000
 MAX_TITLE_LENGTH = 256
 MAX_ANALYST_LENGTH = 128
 MAX_NOTE_LENGTH = 4096
@@ -642,6 +643,9 @@ def _validate_investigation(value: dict[str, Any]) -> dict[str, Any]:
         items = value.get(field)
         if not isinstance(items, list) or len(items) > maximum:
             raise LifecycleError(f"investigation {field} is invalid")
+    comparisons = value.setdefault("comparisons", [])
+    if not isinstance(comparisons, list) or len(comparisons) > MAX_COMPARISONS:
+        raise LifecycleError("investigation comparisons are invalid")
     for item in value["datasets"]:
         if not isinstance(item, dict) or not isinstance(item.get("dataset_id"), str):
             raise LifecycleError("investigation dataset reference is invalid")
@@ -653,6 +657,28 @@ def _validate_investigation(value: dict[str, Any]) -> dict[str, Any]:
             raise LifecycleError("investigation snapshot dataset reference is invalid")
     if any(not isinstance(item, str) for item in value["run_ids"]):
         raise LifecycleError("investigation run references are invalid")
+    for item in comparisons:
+        if not isinstance(item, dict):
+            raise LifecycleError("investigation comparison reference is invalid")
+        for field in (
+            "run_id",
+            "before_snapshot_id",
+            "after_snapshot_id",
+            "before_fingerprint",
+            "after_fingerprint",
+            "comparison_schema_version",
+            "created_at",
+        ):
+            if not isinstance(item.get(field), str) or not item[field]:
+                raise LifecycleError(f"investigation comparison {field} is invalid")
+        if not all(
+            re.fullmatch(r"[0-9a-f]{64}", cast(str, item[field]))
+            for field in ("before_fingerprint", "after_fingerprint")
+        ):
+            raise LifecycleError("investigation comparison fingerprint is invalid")
+        if not isinstance(item.get("analysis_configuration"), dict):
+            raise LifecycleError("investigation comparison configuration is invalid")
+        _clean_optional(item.get("recorded_by"), "analyst identity", MAX_ANALYST_LENGTH)
     for item in value["notes"]:
         if not isinstance(item, dict) or not isinstance(item.get("at"), str):
             raise LifecycleError("investigation note is invalid")
@@ -713,6 +739,7 @@ def list_investigations(root: Path, *, status: str | None = None) -> list[dict[s
                     "updated_at": record["updated_at"],
                     "dataset_count": len(record["datasets"]),
                     "run_count": len(record["run_ids"]),
+                    "comparison_count": len(record.get("comparisons", [])),
                 }
             )
     if len(items) > MAX_INVESTIGATIONS:
@@ -746,6 +773,7 @@ def create_investigation(
         "datasets": [],
         "snapshots": [],
         "run_ids": [],
+        "comparisons": [],
         "notes": [],
         "history": [
             {
@@ -894,6 +922,52 @@ def add_run_to_investigation(root: Path, investigation_id: str, run_id: str) -> 
     return record
 
 
+def link_comparison_to_investigation(
+    root: Path,
+    investigation_id: str,
+    *,
+    reference: dict[str, Any],
+    by: str | None = None,
+) -> dict[str, Any]:
+    """Attach one recorded comparison reference and history event to an investigation.
+
+    The reference is a bounded provenance summary, not a copy of the comparison
+    document. The comparison document itself remains in its immutable analysis
+    run (``reference["run_id"]``).
+    """
+    _require_workspace(root)
+    analyst = _clean_optional(by, "analyst identity", MAX_ANALYST_LENGTH)
+    record = read_investigation(root, investigation_id)
+    run_id = cast(str, reference["run_id"])
+    read_run(root, run_id)
+    comparisons = cast(list[dict[str, Any]], record["comparisons"])
+    if any(item.get("run_id") == run_id for item in comparisons):
+        return record
+    entry = dict(reference)
+    if analyst is not None:
+        entry["recorded_by"] = analyst
+    comparisons.append(entry)
+    record["comparisons"] = comparisons[-MAX_COMPARISONS:]
+    timestamp = str(entry["created_at"])
+    history = cast(list[dict[str, Any]], record["history"])
+    history.append(
+        {
+            "at": timestamp,
+            "from": record["status"],
+            "to": record["status"],
+            "by": analyst,
+            "event": "comparison_recorded",
+            "run_id": run_id,
+            "before_snapshot_id": entry["before_snapshot_id"],
+            "after_snapshot_id": entry["after_snapshot_id"],
+        }
+    )
+    record["history"] = history[-MAX_HISTORY:]
+    record["updated_at"] = timestamp
+    _write_investigation(root, record)
+    return record
+
+
 def _validate_run(value: dict[str, Any]) -> dict[str, Any]:
     if value.get("format") != LIFECYCLE_FORMAT:
         raise LifecycleError("unsupported analysis-run format")
@@ -907,13 +981,24 @@ def _validate_run(value: dict[str, Any]) -> dict[str, Any]:
     for field in ("created_at", "kind", "tool_version", "input_fingerprint"):
         if not isinstance(value.get(field), str):
             raise LifecycleError(f"analysis-run {field} is invalid")
-    if value["kind"] not in {"report", "investigation"}:
+    if value["kind"] not in {"report", "investigation", "comparison"}:
         raise LifecycleError("analysis-run kind is invalid")
     if not re.fullmatch(r"[0-9a-f]{64}", cast(str, value["input_fingerprint"])):
         raise LifecycleError("analysis-run input fingerprint is invalid")
     dataset = value.get("dataset")
     if dataset is not None and not isinstance(dataset, dict):
         raise LifecycleError("analysis-run dataset reference is invalid")
+    datasets = value.get("datasets", [])
+    if not isinstance(datasets, list) or len(datasets) > MAX_RUNS:
+        raise LifecycleError("analysis-run dataset references are invalid")
+    for item in datasets:
+        if not isinstance(item, dict) or not all(
+            isinstance(item.get(field), str)
+            for field in ("dataset_id", "name", "snapshot_id", "directory")
+        ):
+            raise LifecycleError("analysis-run dataset reference is invalid")
+    if value["kind"] == "comparison" and len(datasets) != 2:
+        raise LifecycleError("comparison run requires exactly two dataset references")
     for field in ("rule_versions", "analysis_configuration", "result_summary", "reproducibility"):
         if not isinstance(value.get(field), dict):
             raise LifecycleError(f"analysis-run {field} is invalid")
@@ -945,10 +1030,13 @@ def record_analysis_run(
     analysis_configuration: dict[str, Any],
     result_summary: dict[str, Any],
     rule_versions: dict[str, str],
+    datasets: list[DatasetReference] | None = None,
+    reproducible: bool | None = None,
+    tool_version: str | None = None,
 ) -> dict[str, Any]:
     """Persist an immutable analysis-run record with its evidence references."""
-    if kind not in {"report", "investigation"}:
-        raise LifecycleError("analysis-run kind must be report or investigation")
+    if kind not in {"report", "investigation", "comparison"}:
+        raise LifecycleError("analysis-run kind must be report, investigation, or comparison")
     _require_workspace(root)
     directory = runs_directory(root)
     existing: set[str] = set()
@@ -967,22 +1055,36 @@ def record_analysis_run(
             "snapshot_id": dataset.snapshot_id,
             "directory": dataset.directory,
         }
-    reproducible = dataset is not None and dataset.input_fingerprint == input_fingerprint
+    related: list[dict[str, Any]] = []
+    for item in datasets or []:
+        candidate = {
+            "dataset_id": item.dataset_id,
+            "name": item.dataset_name,
+            "snapshot_id": item.snapshot_id,
+            "directory": item.directory,
+        }
+        if candidate not in related:
+            related.append(candidate)
+    related.sort(key=lambda item: (item["snapshot_id"], item["dataset_id"]))
+    if reproducible is None:
+        reproducible = dataset is not None and dataset.input_fingerprint == input_fingerprint
+    inputs_registered = dataset is not None or bool(related)
     record: dict[str, Any] = {
         "format": LIFECYCLE_FORMAT,
         "run_id": run_id,
         "kind": kind,
         "created_at": _now(),
-        "tool_version": document.get("tool_version", "unknown"),
+        "tool_version": tool_version or document.get("tool_version", "unknown"),
         "report_schema_version": report_schema_version,
         "input_fingerprint_algorithm": "sha256",
         "input_fingerprint": input_fingerprint,
         "dataset": reference,
+        "datasets": related,
         "rule_versions": dict(sorted(rule_versions.items())),
         "analysis_configuration": analysis_configuration,
         "result_summary": result_summary,
         "reproducibility": {
-            "inputs_registered": dataset is not None,
+            "inputs_registered": inputs_registered,
             "input_fingerprint_matches_snapshot": reproducible,
             "status": (
                 "registered_inputs_and_versions_recorded"
@@ -1036,8 +1138,19 @@ def list_runs(root: Path, *, dataset: str | None = None) -> list[dict[str, Any]]
             raise LifecycleError("analysis-run identifier does not match its filename")
         reference = record.get("dataset")
         dataset_id = reference.get("dataset_id") if isinstance(reference, dict) else None
-        if selected is not None and dataset_id != selected:
+        related = record.get("datasets", [])
+        related_dataset_ids = {
+            item.get("dataset_id")
+            for item in related
+            if isinstance(item, dict) and isinstance(item.get("dataset_id"), str)
+        }
+        if selected is not None and dataset_id != selected and selected not in related_dataset_ids:
             continue
+        snapshot_ids = [
+            cast(str, item["snapshot_id"])
+            for item in related
+            if isinstance(item, dict) and isinstance(item.get("snapshot_id"), str)
+        ]
         items.append(
             {
                 "run_id": record["run_id"],
@@ -1050,6 +1163,7 @@ def list_runs(root: Path, *, dataset: str | None = None) -> list[dict[str, Any]]
                 "snapshot_id": (
                     reference.get("snapshot_id") if isinstance(reference, dict) else None
                 ),
+                "snapshot_ids": snapshot_ids,
                 "input_fingerprint": record["input_fingerprint"],
                 "reproducibility": record["reproducibility"].get("status"),
             }
@@ -1132,7 +1246,8 @@ def check_lifecycle(root: Path, *, workspace_datasets: set[str] | None = None) -
             except LifecycleError as exc:
                 issues.append(f"{path}: {exc}")
                 continue
-            if record.get(f"{label.replace('-', '_')}_id") != path.stem:
+            id_field = "investigation_id" if label == "investigation" else "run_id"
+            if record.get(id_field) != path.stem:
                 issues.append(f"{path}: identifier does not match its filename")
             if label == "investigation":
                 for reference in record.get("datasets", []):
@@ -1146,10 +1261,25 @@ def check_lifecycle(root: Path, *, workspace_datasets: set[str] | None = None) -
                 for run_id in record.get("run_ids", []):
                     if not _run_path(root, run_id).is_file():
                         issues.append(f"{path}: unknown analysis-run reference {run_id}")
+                for comparison in record.get("comparisons", []):
+                    run_id = comparison.get("run_id")
+                    if not isinstance(run_id, str) or not _run_path(root, run_id).is_file():
+                        issues.append(f"{path}: unknown comparison run reference {run_id}")
+                    for key in ("before_snapshot_id", "after_snapshot_id"):
+                        if comparison.get(key) not in registry["snapshots"]:
+                            issues.append(f"{path}: unknown comparison {key} {comparison.get(key)}")
             else:
                 reference = record.get("dataset")
                 if isinstance(reference, dict):
                     for key, index in (("dataset_id", "datasets"), ("snapshot_id", "snapshots")):
                         if reference.get(key) not in registry[index]:
                             issues.append(f"{path}: unknown {key} reference {reference.get(key)}")
+                for item in record.get("datasets", []):
+                    if isinstance(item, dict):
+                        for key, index in (
+                            ("dataset_id", "datasets"),
+                            ("snapshot_id", "snapshots"),
+                        ):
+                            if item.get(key) not in registry[index]:
+                                issues.append(f"{path}: unknown {key} reference {item.get(key)}")
     return issues

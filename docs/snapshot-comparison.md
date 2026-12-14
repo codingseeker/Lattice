@@ -6,7 +6,9 @@
 
 Either `BEFORE` or `AFTER` may be `-` to read that snapshot from standard input; use `-` for at most one input because the stream is consumed once. On success without `--output`, `compare` writes exactly one JSON document to standard output. Input warnings and errors go to standard error, so they cannot corrupt that document. Malformed or invalid input exits with status `2`, writes diagnostics to standard error, and writes no partial JSON to standard output. Successful runs exit with status `0` even when warnings are reported.
 
-With `--output PATH`, the JSON document is written to `PATH` using the atomic, non-overwriting write path described in [reporting.md](reporting.md), and standard output receives only a short confirmation line. Warnings and errors still go to standard error. `--force` is required to replace an existing output file and is rejected with status `2` when used without `--output`. Serialization, output-size, and output-write failures exit with status `2` and report the error on standard error.
+With `--output PATH`, the JSON document is written to `PATH` using the atomic, non-overwriting write path described in [reporting.md](reporting.md), and standard output receives only a short confirmation line (or a JSON confirmation document under global `--json`). Warnings and errors still go to standard error. `--force` is required to replace an existing output file and is rejected with status `2` when used without `--output`. Serialization, output-size, and output-write failures exit with status `2` and report the error on standard error.
+
+When both inputs are distinct registered workspace datasets or snapshots, `--investigation INV-... [--by ANALYST]` records an immutable `comparison` run (`runs/RUN-*.json`), attaches both snapshots to `INV-...`, and links a bounded comparison provenance reference to the investigation record. Unregistered file inputs and self-comparisons fail closed with exit status `2`.
 
 ## Compatibility and identity
 

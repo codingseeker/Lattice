@@ -19,7 +19,7 @@ lattice export fixtures/synthetic/valid.json --output opengraph.json
 lattice validate - < fixtures/synthetic/valid.json
 ```
 
-Named input paths must resolve to regular files. Use `-` as the input argument to read one UTF-8 JSON document from standard input; standard input is subject to the same 10 MiB limit, and malformed or invalid input is reported with the normal exit codes. Errors and warnings are written to standard error; data and confirmations are written to standard output. Successful commands exit `0`; invalid input or an unsafe/incomplete operation exits `2`.
+Named input paths must resolve to regular files. Use `-` as the input argument to read one UTF-8 JSON document from standard input; standard input is subject to the same 10 MiB limit, and malformed or invalid input is reported with the normal exit codes. Pass global `--json` before a subcommand (for example `lattice --json validate ...` or `lattice --json findings`) to emit one deterministic machine-readable JSON document on standard output without changing exit codes or human-readable defaults. Errors and warnings are written to standard error; data and confirmations are written to standard output. Successful commands exit `0`; invalid input or an unsafe/incomplete operation exits `2`.
 
 Validation is offline and checks the schema, identifiers, duplicate IDs, and relationship references. Unsupported relationship types are rejected. Repeated relationship records are retained with a warning. The graph command builds a normalized directed multigraph; analyze reports bounded paths, membership/ACL/computer/delegation review findings, and any observed relationships outside implemented rule scope; report creates evidence-linked findings and terminal, JSON, HTML, Markdown, CSV, or SVG output. CLI exports pseudonymize identifiers and omit object names by default; use `--include-identifiers` only for authorized reports. PDF output uses the optional local ReportLab renderer (`python -m pip install 'lattice-ad-analysis[reports]'`). Renderers consume the same structured analysis result and do not access original collection files. The current schema cannot determine group sensitivity or effective permissions, so it does not assign severity or claim exploitability. See [docs/reporting.md](docs/reporting.md).
 
@@ -34,6 +34,8 @@ lattice dataset list
 lattice snapshot list
 lattice investigation create --title "Exposure review" --dataset collection
 lattice investigation status INV-... --status active --note "Triage started"
+lattice compare SNP-... SNP-... --source S-1-... --target S-1-... --investigation INV-...
+lattice investigation export INV-... --output bundle.json
 lattice report collection --source S-1-... --target S-1-... --format json --record-run
 lattice run list
 lattice inspect

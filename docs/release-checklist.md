@@ -503,5 +503,85 @@ CPython 3.14.10 and a fresh CPython 3.14.6 wheel environment.
   membership, effective token construction, effective permissions, ADCS, Group
   Policy, and trust transitions remain unmodeled. No new dependency, network
   behavior, database, service, or GUI was added.
-- **Commit state:** Track B changes remain uncommitted pending explicit
-  approval. No Track C work was started.
+- **Commit state:** Track B was approved and committed as `f7de748`
+  (`fix: tighten rule applicability and finding evidence scope`) on top of
+  `2ece7f1`. No tag or push was performed for Track B.
+
+## Phase 2 Track C — analyst workflow and CLI polish (2026-12-14)
+
+This track adds global `--json` CLI output (`LAT-AUD-009`), investigation-linked
+snapshot comparison provenance, and bounded deterministic investigation export
+bundles. It does not add live collection, databases, APIs, new relationship
+rules, or AI-generated conclusions. Verification used the repository `.venv` on
+CPython 3.14.10 and a fresh CPython 3.14.6 wheel environment.
+
+- **Global `--json` mode (`LAT-AUD-009`):** the root CLI callback (`--json`)
+  enables deterministic single-document JSON output across commands (`--version`,
+  `rules`, `init`, `status`, `doctor`, `import`, `inspect`, `dataset`,
+  `snapshot`, `investigation`, `run`, `findings`, `show`, `annotate`,
+  `validate`, `graph`, `analyze`, `report`, `compare`, `investigate`, and
+  `export`) via [cli_json.py](../src/lattice/cli_json.py) without changing
+  human-readable defaults, local `--json` flags, or exit codes.
+- **Comparison-to-investigation linking:** `lattice compare ... --investigation
+  INV-... [--by ANALYST]` records an immutable `comparison` run (`RUN-*.json`),
+  attaches both registered snapshots to `INV-...`, and appends a bounded
+  comparison provenance reference and `comparison_recorded` history event to
+  `INV-*.json`. Unregistered file inputs, self-comparisons, unknown
+  investigations, and colliding `--output` paths without `--force` fail closed
+  with exit status `2` without creating orphan runs. Fixed `check_lifecycle`
+  analysis-run filename verification (`run_id`) and extended `list_runs` and
+  `check_lifecycle` for multi-snapshot `datasets` references.
+- **Investigation export bundle:** `lattice investigation export INV-...`
+  ([bundle.py](../src/lattice/bundle.py)) emits a deterministic JSON bundle
+  (`bundle_schema_version: "1.0"`) under the 32 MiB output cap separating
+  immutable `evidence_references`, re-validated and re-evaluated
+  `derived_findings` (verifying snapshot `dataset.json` SHA-256 fingerprints
+  and enforcing `--max-findings` and bundle caps with explicit `omissions`),
+  and mutable `analyst_annotations` (finding annotations plus
+  `investigation_notes`).
+- **Docs:** [lifecycle.md](lifecycle.md),
+  [snapshot-comparison.md](snapshot-comparison.md), and [README.md](../README.md)
+  document the Track C CLI flags, comparison linking, and export bundles.
+
+### Track C verification
+
+- **Focused tests:** `.venv/bin/python -m pytest -q tests/test_track_c.py
+  tests/test_lifecycle.py tests/test_temporal.py tests/test_investigation.py` →
+  **56 passed**.
+- **Full suite:** `.venv/bin/python -m pytest -q` → **394 passed, 2 skipped**
+  (396 collected). The skips are the pre-existing environment-gated checks at
+  `tests/test_security_regressions.py:345` (`/tmp` not owned by root) and
+  `tests/test_security_regressions.py:939` (device node privileges unavailable).
+- **Quality checks:** `ruff check .` → `All checks passed!`;
+  `ruff format --check .` → `54 files already formatted`; `mypy src` →
+  `Success: no issues found in 19 source files`; `pip check` → `No broken
+  requirements found`; `git diff --check` → exit 0.
+- **Scenarios:** `benchmarks/evaluate_scenarios.py` → exit 0. Structural 9 TP /
+  0 FP / 0 FN; membership-context 8 / 0 / 0; security-transition metrics remain
+  `not_evaluable`. Raw output in `/tmp/lattice-track-c-scenarios.json` (outside
+  the repository).
+- **Benchmark:** `PYTHONPATH=src benchmarks/benchmark_pipeline.py --sizes
+  100,1000,5000 --repeats 3` → exit 0. Six workloads, all complete and
+  untruncated, 10 paths / 10 findings / 0 known omitted candidates each, all
+  reports within the output limit. Largest star: 625.818 ms end-to-end median,
+  73,692 KiB peak RSS; largest branching: 662.434 ms, 74,340 KiB. Raw output in
+  `/tmp/lattice-track-c-benchmark.json` (outside the repository). These are
+  synthetic local measurements, not real-AD throughput claims.
+- **Packaging:** `uv build --offline --out-dir /tmp/lattice-track-c-dist .`
+  produced a 106,576-byte wheel and 157,666-byte sdist. The wheel contains 19
+  package modules and five distribution files, with no tests, fixtures, or
+  local data. A fresh CPython 3.14.6 venv installed the wheel; `uv pip check`
+  reported compatible packages; `lattice --json --version`, `lattice --json
+  validate`, `lattice --json init`, `lattice --json rules list`, `lattice
+  --json analyze`, and `lattice --json export` passed from outside the source
+  tree.
+- **Compatibility:** JSON schema 1.0 format, report schema 1.4, comparison
+  schema 1.0, investigation report schema 1.0, CLI subcommands, exit codes, and
+  existing human-readable defaults are preserved. Investigation records gain an
+  optional additive `comparisons` list (defaulting to `[]` on older records)
+  and `comparison` analysis runs use the additive `datasets` list.
+- **Limitations:** these tests use authored synthetic inputs, not a
+  representative real-AD export. No new dependency, network behavior, database,
+  service, or GUI was added.
+- **Commit state:** Track C changes remain uncommitted pending explicit
+  approval at the Track C gate. No tag or push was performed.
