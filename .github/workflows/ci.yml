@@ -44,7 +44,7 @@ jobs:
         run: ruff format --check .
 
       - name: Strict type checks
-        run: mypy src
+        run: mypy src tests
 
       - name: Dependency consistency
         run: python -m pip check

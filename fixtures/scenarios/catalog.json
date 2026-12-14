@@ -265,6 +265,146 @@
         "returned_path_evidence": ["SYN-R1"],
         "known_omitted_candidate_evidence": ["SYN-R2"]
       }
+    },
+    {
+      "id": "primary_group_privileged_membership",
+      "rationale": "A validated user-to-group primary_group record to Domain Admins (RID 512) supports a structural path and triggers primary-group privileged review, while semantics-aware mode keeps membership_context restricted to member_of edges.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [
+          {"id": "SYN-U", "type": "user"},
+          {"id": "S-1-5-21-100-200-300-512", "type": "group", "name": "Domain Admins"}
+        ],
+        "relationships": [
+          {
+            "id": "SYN-PG1",
+            "source_id": "SYN-U",
+            "target_id": "S-1-5-21-100-200-300-512",
+            "type": "primary_group",
+            "provenance": {"source_record_id": "SYN-ROW-PG1", "source": "synthetic fixture"}
+          }
+        ]
+      },
+      "expected": {
+        "validation": "valid",
+        "warning_codes": [],
+        "structural_paths": [
+          {
+            "objects": ["SYN-U", "S-1-5-21-100-200-300-512"],
+            "relationships": ["SYN-PG1"],
+            "provenance_sources": ["SYN-ROW-PG1"]
+          }
+        ],
+        "membership_context_paths": [],
+        "security_transition_status": "not_modeled",
+        "unknowns": [
+          "Primary-group membership alone does not verify effective token construction or exploitability."
+        ],
+        "evidence_references": ["SYN-PG1", "SYN-ROW-PG1"]
+      }
+    },
+    {
+      "id": "primary_group_non_privileged_no_finding",
+      "rationale": "A user primary_group edge to a non-privileged group (RID 513 Domain Users) is structurally connected, excluded from member_of membership-context traversal, and produces no privileged primary-group finding.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [
+          {"id": "SYN-U", "type": "user"},
+          {"id": "S-1-5-21-100-200-300-513", "type": "group", "name": "Domain Users"}
+        ],
+        "relationships": [
+          {
+            "id": "SYN-PG2",
+            "source_id": "SYN-U",
+            "target_id": "S-1-5-21-100-200-300-513",
+            "type": "primary_group",
+            "provenance": {"source_record_id": "SYN-ROW-PG2", "source": "synthetic fixture"}
+          }
+        ]
+      },
+      "expected": {
+        "validation": "valid",
+        "warning_codes": [],
+        "structural_paths": [
+          {
+            "objects": ["SYN-U", "S-1-5-21-100-200-300-513"],
+            "relationships": ["SYN-PG2"],
+            "provenance_sources": ["SYN-ROW-PG2"]
+          }
+        ],
+        "membership_context_paths": [],
+        "security_transition_status": "not_modeled",
+        "unknowns": [
+          "A routine non-privileged primary_group assignment is not elevated into a privileged finding."
+        ],
+        "evidence_references": ["SYN-PG2", "SYN-ROW-PG2"]
+      }
+    },
+    {
+      "id": "primary_group_without_provenance",
+      "rationale": "A primary_group record without provenance remains valid structural evidence while explicitly reporting unknown source attribution.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [
+          {"id": "SYN-U", "type": "user"},
+          {"id": "SYN-G", "type": "group"}
+        ],
+        "relationships": [
+          {
+            "id": "SYN-PG3",
+            "source_id": "SYN-U",
+            "target_id": "SYN-G",
+            "type": "primary_group"
+          }
+        ]
+      },
+      "expected": {
+        "validation": "valid",
+        "warning_codes": [],
+        "structural_paths": [
+          {
+            "objects": ["SYN-U", "SYN-G"],
+            "relationships": ["SYN-PG3"],
+            "provenance_sources": [null]
+          }
+        ],
+        "membership_context_paths": [],
+        "security_transition_status": "not_modeled",
+        "unknowns": [
+          "Source record and observation time are unknown; primary-group assignment is unverified."
+        ],
+        "evidence_references": ["SYN-PG3"]
+      }
+    },
+    {
+      "id": "primary_group_invalid_source_rejected",
+      "rationale": "A group object cannot be the source of a primary_group relationship; input validation fails closed with invalid_relationship_endpoint_type.",
+      "input": {
+        "schema_version": "1.0",
+        "objects": [
+          {"id": "SYN-G1", "type": "group"},
+          {"id": "SYN-G2", "type": "group"}
+        ],
+        "relationships": [
+          {
+            "id": "SYN-PG-BAD",
+            "source_id": "SYN-G1",
+            "target_id": "SYN-G2",
+            "type": "primary_group"
+          }
+        ]
+      },
+      "expected": {
+        "validation": "invalid",
+        "error_codes": ["invalid_relationship_endpoint_type"],
+        "structural_paths": null,
+        "membership_context_paths": null,
+        "security_transition_status": "not_modeled",
+        "unknowns": [
+          "primary_group is supported only from user or computer objects to group objects."
+        ],
+        "evidence_references": []
+      }
     }
   ]
 }

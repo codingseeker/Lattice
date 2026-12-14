@@ -425,13 +425,17 @@ def _semantic_diagnostics(dataset: DirectoryDataset) -> tuple[Diagnostic, ...]:
         target_object = objects_by_id.get(relationship.target_id)
         relationship_type = relationship.type
         is_membership = relationship_type is RelationshipType.MEMBER_OF
+        is_primary_group = relationship_type is RelationshipType.PRIMARY_GROUP
         is_computer_relationship = relationship_type in _COMPUTER_RELATIONSHIP_TYPES
         is_replication_relationship = relationship_type in _REPLICATION_RELATIONSHIP_TYPES
         is_delegation_relationship = relationship_type in _DELEGATION_RELATIONSHIP_TYPES
         principal_types = {"user", "group", "computer"}
+        account_types = {"user", "computer"}
         allowed_source_types = _DELEGATION_SOURCE_TYPES.get(relationship_type, principal_types)
         if source_object is not None and (
-            source_object.type.value not in principal_types
+            source_object.type.value not in account_types
+            if is_primary_group
+            else source_object.type.value not in principal_types
             if is_membership or is_computer_relationship or is_replication_relationship
             else source_object.type.value not in allowed_source_types
             if is_delegation_relationship
@@ -443,7 +447,9 @@ def _semantic_diagnostics(dataset: DirectoryDataset) -> tuple[Diagnostic, ...]:
                     "error",
                     f"{base}.source_id",
                     (
-                        "member_of source must be a user, group, or computer object"
+                        "primary_group source must be a user or computer object"
+                        if is_primary_group
+                        else "member_of source must be a user, group, or computer object"
                         if is_membership
                         else (
                             "computer relationship source must be a user, group, or computer object"
@@ -461,13 +467,21 @@ def _semantic_diagnostics(dataset: DirectoryDataset) -> tuple[Diagnostic, ...]:
                     ),
                 )
             )
-        if is_membership and target_object is not None and target_object.type.value != "group":
+        if (
+            (is_membership or is_primary_group)
+            and target_object is not None
+            and target_object.type.value != "group"
+        ):
             errors.append(
                 Diagnostic(
                     "invalid_relationship_endpoint_type",
                     "error",
                     f"{base}.target_id",
-                    "member_of target must be a group object",
+                    (
+                        "primary_group target must be a group object"
+                        if is_primary_group
+                        else "member_of target must be a group object"
+                    ),
                 )
             )
         if (

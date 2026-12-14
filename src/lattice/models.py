@@ -53,6 +53,7 @@ class RelationshipType(StrEnum):
     """Observed membership, computer access/session, and selected SharpHound ACE records."""
 
     MEMBER_OF = "member_of"
+    PRIMARY_GROUP = "primary_group"
     GENERIC_ALL = "generic_all"
     GENERIC_WRITE = "generic_write"
     WRITE_DACL = "write_dacl"

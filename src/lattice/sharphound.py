@@ -11,7 +11,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from pydantic import ValidationError
 
@@ -55,12 +55,25 @@ _MODELED_RECORD_FIELDS = {
     "ObjectId",
     "ObjectType",
     "Name",
+    "PrimaryGroupSID",
     "Properties",
     "Members",
     "Aces",
     *_COMPUTER_RELATIONSHIPS,
     *_DELEGATION_RELATIONSHIPS,
 }
+
+
+def _is_valid_identifier(value: object) -> TypeGuard[str]:
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= 256
+        and value == value.strip()
+        and not any(
+            ord(character) < 0x20 or ord(character) == 0x7F or 0xD800 <= ord(character) <= 0xDFFF
+            for character in value
+        )
+    )
 
 
 class SharpHoundError(ValueError):
@@ -211,8 +224,9 @@ def _parse_json(content: bytes) -> dict[str, Any]:
     if len(content) > MAX_COLLECTION_FILE:
         raise SharpHoundError("collection file exceeds size limit")
     try:
+        text = content.decode("utf-8-sig")
         value = json.loads(
-            content,
+            text,
             object_pairs_hook=_unique_object,
             parse_constant=_reject_constant,
             parse_int=_bounded_int,
@@ -285,6 +299,8 @@ def import_collection(source: str | Path) -> ImportedCollection:
     entries = source_entries.entries
     objects: dict[str, dict[str, Any]] = {}
     memberships: set[tuple[str, str, str]] = set()
+    primary_groups: dict[str, tuple[str, str]] = {}
+    conflicting_primary_groups: set[str] = set()
     permission_relationships: list[dict[str, Any]] = []
     computer_relationships: dict[tuple[str, str, str], dict[str, Any]] = {}
     versions: set[int] = set()
@@ -350,7 +366,7 @@ def import_collection(source: str | Path) -> ImportedCollection:
                 if declared_type.lower() != kind:
                     invalid += 1
                     continue
-            if not isinstance(object_id, str) or not object_id or len(object_id) > 256:
+            if not _is_valid_identifier(object_id):
                 invalid += 1
                 continue
             display_name = None
@@ -397,6 +413,22 @@ def import_collection(source: str | Path) -> ImportedCollection:
                     existing_object["unconstrained_delegation"] = unconstrained_delegation
                 if display_name is not None:
                     existing_object.setdefault("name", display_name)
+            if "PrimaryGroupSID" in record and record["PrimaryGroupSID"] is not None:
+                raw_primary_group = record["PrimaryGroupSID"]
+                if (
+                    kind not in {"user", "computer"}
+                    or not _is_valid_identifier(raw_primary_group)
+                    or raw_primary_group == object_id
+                ):
+                    invalid += 1
+                else:
+                    pg_sid = str(raw_primary_group)
+                    previous_pg = primary_groups.get(object_id)
+                    if previous_pg is not None and previous_pg[0] != pg_sid:
+                        conflicting_primary_groups.add(object_id)
+                        invalid += 1
+                    elif object_id not in conflicting_primary_groups:
+                        primary_groups[object_id] = (pg_sid, category)
             members = record.get("Members")
             if members is not None and not isinstance(members, list):
                 if kind == "group":
@@ -413,13 +445,8 @@ def import_collection(source: str | Path) -> ImportedCollection:
                     member_kind = member.get("ObjectType", member.get("MemberType"))
                     if isinstance(member_kind, str):
                         member_kind = member_kind.lower()
-                    if (
-                        isinstance(member_id, str)
-                        and member_id
-                        and len(member_id) <= 256
-                        and member_kind in _KIND_ALIASES
-                    ):
-                        memberships.add((member_id, object_id, _KIND_ALIASES[member_kind]))
+                    if _is_valid_identifier(member_id) and member_kind in _KIND_ALIASES:
+                        memberships.add((str(member_id), object_id, _KIND_ALIASES[member_kind]))
                     else:
                         invalid += 1
             if kind == "computer":
@@ -428,7 +455,8 @@ def import_collection(source: str | Path) -> ImportedCollection:
                     stats["computer_records"] += 1
                     raw_records = record.get(field)
                     if isinstance(raw_records, dict):
-                        records = raw_records.get("Results", [])
+                        raw_results = raw_records.get("Results", [])
+                        records = [] if raw_results is None else raw_results
                         collected = raw_records.get("Collected")
                         if collected is True:
                             stats["collected_records"] += 1
@@ -463,9 +491,7 @@ def import_collection(source: str | Path) -> ImportedCollection:
                             related_kind.lower() if isinstance(related_kind, str) else None
                         )
                         if (
-                            not isinstance(related_id, str)
-                            or not related_id
-                            or len(related_id) > 256
+                            not _is_valid_identifier(related_id)
                             or related_kind not in _KIND_ALIASES
                         ):
                             invalid += 1
@@ -506,6 +532,8 @@ def import_collection(source: str | Path) -> ImportedCollection:
                 if field not in record:
                     continue
                 raw_delegations = record[field]
+                if raw_delegations is None:
+                    continue
                 if not isinstance(raw_delegations, list):
                     invalid += 1
                     continue
@@ -522,12 +550,7 @@ def import_collection(source: str | Path) -> ImportedCollection:
                     related_id = related.get("ObjectIdentifier", related.get("ObjectId"))
                     related_kind = related.get("ObjectType")
                     related_kind = related_kind.lower() if isinstance(related_kind, str) else None
-                    if (
-                        not isinstance(related_id, str)
-                        or not related_id
-                        or len(related_id) > 256
-                        or related_kind not in _KIND_ALIASES
-                    ):
+                    if not _is_valid_identifier(related_id) or related_kind not in _KIND_ALIASES:
                         invalid += 1
                         continue
                     if field == "AllowedToDelegate" and related_kind != "computer":
@@ -575,7 +598,8 @@ def import_collection(source: str | Path) -> ImportedCollection:
                             },
                         },
                     )
-            aces = record.get("Aces", [])
+            raw_aces = record.get("Aces", [])
+            aces = [] if raw_aces is None else raw_aces
             if not isinstance(aces, list):
                 invalid += 1
                 continue
@@ -590,9 +614,7 @@ def import_collection(source: str | Path) -> ImportedCollection:
                     unsupported_fields += 1
                     continue
                 if (
-                    not isinstance(ace_principal_id, str)
-                    or not ace_principal_id
-                    or len(ace_principal_id) > 256
+                    not _is_valid_identifier(ace_principal_id)
                     or not isinstance(principal_type, str)
                     or principal_type.casefold() not in _KIND_ALIASES
                 ):
@@ -631,6 +653,28 @@ def import_collection(source: str | Path) -> ImportedCollection:
                 )
     for member_id, _, member_type in memberships:
         objects.setdefault(member_id, {"id": member_id, "type": member_type})
+    primary_group_relationships: list[dict[str, Any]] = []
+    for source_id, (pg_sid, source_category) in sorted(primary_groups.items()):
+        if source_id in conflicting_primary_groups:
+            continue
+        existing_group = objects.get(pg_sid)
+        if existing_group is not None and existing_group["type"] != "group":
+            invalid += 1
+            continue
+        objects.setdefault(pg_sid, {"id": pg_sid, "type": "group"})
+        evidence_hash = hashlib.sha256(f"{source_id}\0{pg_sid}".encode()).hexdigest()[:16]
+        primary_group_relationships.append(
+            {
+                "id": f"sh-primary-group-{evidence_hash}",
+                "source_id": source_id,
+                "target_id": pg_sid,
+                "type": "primary_group",
+                "provenance": {
+                    "source_record_id": f"sh-primarygroupsid-{evidence_hash}",
+                    "source": f"SharpHound {source_category} PrimaryGroupSID",
+                },
+            }
+        )
     relations = [
         {
             "id": "sh-membership-" + hashlib.sha256(f"{member}\0{group}".encode()).hexdigest()[:16],
@@ -641,6 +685,7 @@ def import_collection(source: str | Path) -> ImportedCollection:
         }
         for member, group, _ in sorted(memberships)
     ]
+    relations.extend(primary_group_relationships)
     relations.extend(permission_relationships)
     relations.extend(computer_relationships.values())
     if len(versions) > 1:

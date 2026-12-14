@@ -38,6 +38,7 @@ from lattice.findings import (
     build_report,
     generate_acl_permission_findings,
     generate_computer_relationship_findings,
+    generate_primary_group_findings,
     generate_privileged_findings,
     generate_unconstrained_delegation_findings,
 )
@@ -97,6 +98,7 @@ from lattice.rules import (
     evaluate_generic_all_permissions,
     evaluate_generic_write_permissions,
     evaluate_membership_transitions,
+    evaluate_primary_group_transitions,
     evaluate_unconstrained_delegation,
     evaluate_unmodeled_observations,
     evaluate_write_dacl_permissions,
@@ -990,6 +992,7 @@ def _workspace_rule_findings(
         raise WorkspaceError("stored dataset failed validation")
     items = (
         generate_privileged_findings(parsed.data)
+        + generate_primary_group_findings(parsed.data)
         + generate_acl_permission_findings(parsed.data)
         + generate_computer_relationship_findings(parsed.data)
         + generate_unconstrained_delegation_findings(parsed.data)
@@ -1306,6 +1309,7 @@ def analyze(
             max_expansions=max_expansions,
         )
         transitions = evaluate_membership_transitions(validation.data)
+        primary_group_transitions = evaluate_primary_group_transitions(validation.data)
         permissions = (
             *evaluate_generic_all_permissions(validation.data),
             *evaluate_generic_write_permissions(validation.data),
@@ -1327,6 +1331,7 @@ def analyze(
             analysis_document(
                 result,
                 transitions=transitions,
+                primary_group_transitions=primary_group_transitions,
                 permissions=permissions,
                 computer_relationships=computer_relationships,
                 unconstrained_delegation=unconstrained_delegation,
@@ -1347,6 +1352,16 @@ def analyze(
                 f"{transition.source_id} -> {transition.privilege_group} ({transition.target_id}); "
                 f"evidence={','.join(transition.relationship_ids)}. Current account state and "
                 "token are unverified."
+            )
+        )
+    typer.echo(f"Recognized primary-group privileged memberships: {len(primary_group_transitions)}")
+    for transition in primary_group_transitions:
+        typer.echo(
+            _escape_terminal_text(
+                f"  {transition.rule.rule_id} v{transition.rule.version}: "
+                f"{transition.source_id} -> {transition.privilege_group} ({transition.target_id}); "
+                f"evidence={','.join(transition.relationship_ids)}. Effective token construction "
+                "and account state are unverified."
             )
         )
     typer.echo(f"Observed supported ACL ACEs requiring review: {len(permissions)}")

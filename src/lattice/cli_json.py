@@ -148,6 +148,7 @@ def analysis_document(
     result: AnalysisResult,
     *,
     transitions: tuple[RuleEvidence, ...],
+    primary_group_transitions: tuple[RuleEvidence, ...] = (),
     permissions: tuple[PermissionEvidence, ...],
     computer_relationships: tuple[PermissionEvidence, ...],
     unconstrained_delegation: tuple[PropertyEvidence, ...],
@@ -160,6 +161,9 @@ def analysis_document(
         "source_id": result.source_id,
         "requested_targets": list(result.requested_targets),
         "membership_transitions": [transition_document(item) for item in transitions],
+        "primary_group_transitions": [
+            transition_document(item) for item in primary_group_transitions
+        ],
         "acl_permissions": [permission_document(item) for item in permissions],
         "computer_relationships": [permission_document(item) for item in computer_relationships],
         "unconstrained_delegation": [property_document(item) for item in unconstrained_delegation],

@@ -16,7 +16,12 @@ from lattice.analysis import (
     SecurityTransitionStatus,
     analyze_paths,
 )
-from lattice.findings import build_report
+from lattice.findings import (
+    FindingCategory,
+    build_report,
+    generate_primary_group_findings,
+    generate_privileged_findings,
+)
 from lattice.graph import build_graph
 from lattice.input import parse_text, validate_value
 from lattice.reporting import serialize_json_report
@@ -301,3 +306,36 @@ def test_path_interpretation_separates_membership_from_security_and_environment(
     assert (
         unsupported_path.interpretation.security_transition is SecurityTransitionStatus.NOT_MODELED
     )
+
+
+def test_primary_group_scenarios_separate_member_of_and_token_verification() -> None:
+    catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
+    cases = {case["id"]: case for case in catalog["cases"]}
+
+    positive = cases["primary_group_privileged_membership"]
+    pos_validation = validate_value(positive["input"])
+    assert pos_validation.valid and pos_validation.data is not None
+    assert generate_privileged_findings(pos_validation.data) == []
+    pg_findings = generate_primary_group_findings(pos_validation.data)
+    assert len(pg_findings) == 1
+    assert pg_findings[0].category is FindingCategory.PRIVILEGED_GROUP_MEMBERSHIP
+    assert pg_findings[0].rule_id == "LATTICE-AD-PRIMARY-GROUP-PRIV-001"
+    assert pg_findings[0].relationship_type_signature == ["primary_group"]
+    assert "effective token construction" in pg_findings[0].explanation
+
+    negative = cases["primary_group_non_privileged_no_finding"]
+    neg_validation = validate_value(negative["input"])
+    assert neg_validation.valid and neg_validation.data is not None
+    assert generate_primary_group_findings(neg_validation.data) == []
+
+    incomplete = cases["primary_group_without_provenance"]
+    incomplete_path = analyze_paths(_scenario_graph(incomplete), "SYN-U", ["SYN-G"]).paths[0]
+    assert incomplete_path.interpretation.membership_context is MembershipContextStatus.UNKNOWN
+    assert any(
+        "no provenance" in item for item in incomplete_path.interpretation.unknown_conditions
+    )
+
+    malformed = cases["primary_group_invalid_source_rejected"]
+    mal_validation = validate_value(malformed["input"])
+    assert not mal_validation.valid
+    assert [item.code for item in mal_validation.errors] == ["invalid_relationship_endpoint_type"]

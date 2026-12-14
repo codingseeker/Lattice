@@ -6,7 +6,7 @@ import re
 from collections import deque
 from dataclasses import dataclass
 
-from lattice.models import DirectoryDataset
+from lattice.models import DirectoryDataset, DirectoryObject
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,7 +98,9 @@ PRIVILEGED_MEMBERSHIP_RULE = SecurityRule(
         "The account is enabled and can obtain a relevant security token.",
     ),
     limitations=(
-        "Primary-group membership and dynamic token construction are not evaluated.",
+        "This rule evaluates member_of edges only; primary-group membership is evaluated "
+        "separately by LATTICE-AD-PRIMARY-GROUP-PRIV-001, and dynamic token construction is not "
+        "evaluated.",
         "Nested memberships are followed only through observed member_of records, with a "
         "bounded depth; unresolved or missing group records remain unknown.",
         "Collection freshness, domain scope, account state, and effective token contents "
@@ -108,6 +110,43 @@ PRIVILEGED_MEMBERSHIP_RULE = SecurityRule(
     security_implication=(
         "Potential administrative group membership if the observed record is current and "
         "the account obtains an applicable security token."
+    ),
+    reference="https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/understand-security-identifiers",
+)
+
+PRIMARY_GROUP_PRIVILEGED_RULE = SecurityRule(
+    rule_id="LATTICE-AD-PRIMARY-GROUP-PRIV-001",
+    version="1.0",
+    title="Primary-group membership in a well-known privileged domain group",
+    source_types=("user", "computer"),
+    target_type="group",
+    relationship_type="primary_group",
+    direction="account -primary_group-> [member_of* ->] group",
+    required_evidence=(
+        "A validated primary_group relationship from a user or computer account with its "
+        "relationship ID.",
+        "The primary group (directly or via nested member_of records) is typed as a group and "
+        "has a recognized privileged domain SID/RID.",
+    ),
+    target_rids=(512, 518, 519),
+    prerequisites=(
+        "The primary_group record (for example SharpHound PrimaryGroupSID) reflects the "
+        "account's primaryGroupID at collection time.",
+        "Any nested member_of edges from the primary group represent current memberships.",
+        "The target SID maps to the corresponding well-known group in the assessed domain.",
+        "The account is enabled and can obtain an effective security token containing the group.",
+    ),
+    limitations=(
+        "Primary-group membership alone does not prove effective token construction, account "
+        "enablement, or exploitability.",
+        "Dynamic token construction, SID history, token filtering, ADCS, Group Policy, and "
+        "trust transitions are not evaluated.",
+        "Nested memberships from the primary group are followed only through observed member_of "
+        "records, with a bounded depth; missing group records remain unknown.",
+    ),
+    security_implication=(
+        "Potential administrative group membership via primary-group assignment if the record "
+        "is current and the account obtains an applicable security token."
     ),
     reference="https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/understand-security-identifiers",
 )
@@ -545,6 +584,7 @@ def list_rules() -> tuple[SecurityRule, ...]:
     """Return the currently implemented deterministic rule catalogue."""
     return (
         PRIVILEGED_MEMBERSHIP_RULE,
+        PRIMARY_GROUP_PRIVILEGED_RULE,
         GENERIC_ALL_RULE,
         GENERIC_WRITE_RULE,
         FORCE_CHANGE_PASSWORD_RULE,
@@ -563,9 +603,13 @@ def get_rule(rule_id: str) -> SecurityRule | None:
     return next((rule for rule in list_rules() if rule.rule_id == rule_id), None)
 
 
-def evaluate_membership_transitions(dataset: DirectoryDataset) -> tuple[RuleEvidence, ...]:
-    """Return bounded direct or nested membership paths to recognized privileged groups."""
-    objects = {item.id: item for item in dataset.objects}
+def _membership_graph(
+    dataset: DirectoryDataset,
+) -> tuple[
+    dict[str, DirectoryObject], dict[str, str], dict[str, list[tuple[str, str]]], dict[str, str]
+]:
+    objects_by_id = {item.id: item for item in dataset.objects}
+    object_types = {item.id: item.type.value for item in dataset.objects}
     adjacency: dict[str, list[tuple[str, str]]] = {}
     for relationship in dataset.relationships:
         if relationship.type.value != PRIVILEGED_MEMBERSHIP_RULE.relationship_type:
@@ -583,42 +627,68 @@ def evaluate_membership_transitions(dataset: DirectoryDataset) -> tuple[RuleEvid
         match = _DOMAIN_SID.fullmatch(group.id)
         if match is not None and int(match.group(2)) in PRIVILEGED_MEMBERSHIP_RULE.target_rids:
             privileged[group.id] = _PRIVILEGED_GROUPS[int(match.group(2))]
+    return objects_by_id, object_types, adjacency, privileged
 
+
+def _expand_to_privileged(
+    source_id: str,
+    start_id: str,
+    initial_relationships: tuple[str, ...],
+    initial_objects: tuple[str, ...],
+    *,
+    rule: SecurityRule,
+    adjacency: dict[str, list[tuple[str, str]]],
+    object_types: dict[str, str],
+    privileged: dict[str, str],
+    expansions: int,
+) -> tuple[list[RuleEvidence], int]:
     evidence: list[RuleEvidence] = []
-    expansions = 0
-    for source in sorted(dataset.objects, key=lambda item: item.id):
-        if source.type.value not in PRIVILEGED_MEMBERSHIP_RULE.source_types:
-            continue
-        queue: deque[tuple[str, tuple[str, ...], tuple[str, ...]]] = deque(
-            [(source.id, (), (source.id,))]
+    if initial_relationships and start_id in privileged:
+        evidence.append(
+            RuleEvidence(
+                rule=rule,
+                relationship_ids=initial_relationships,
+                source_id=source_id,
+                target_id=start_id,
+                privilege_group=privileged[start_id],
+            )
         )
-        visited = {source.id}
-        while queue:
-            current, relationship_ids, object_ids = queue.popleft()
-            if len(relationship_ids) >= 16:
+    if object_types.get(start_id) != "group" and start_id != source_id:
+        return evidence, expansions
+    queue: deque[tuple[str, tuple[str, ...], tuple[str, ...]]] = deque(
+        [(start_id, initial_relationships, initial_objects)]
+    )
+    visited = set(initial_objects)
+    while queue:
+        current, relationship_ids, object_ids = queue.popleft()
+        if len(relationship_ids) >= 16:
+            continue
+        for target, relationship_id in adjacency.get(current, ()):
+            expansions += 1
+            if expansions > 1_000_000:
+                raise RuleEvaluationError(
+                    "privileged membership evaluation exceeded its relationship limit"
+                )
+            if target in object_ids or target not in object_types:
                 continue
-            for target, relationship_id in adjacency.get(current, ()):
-                expansions += 1
-                if expansions > 1_000_000:
-                    raise RuleEvaluationError(
-                        "privileged membership evaluation exceeded its relationship limit"
+            path_relationships = (*relationship_ids, relationship_id)
+            if target in privileged:
+                evidence.append(
+                    RuleEvidence(
+                        rule=rule,
+                        relationship_ids=path_relationships,
+                        source_id=source_id,
+                        target_id=target,
+                        privilege_group=privileged[target],
                     )
-                if target in object_ids or target not in objects:
-                    continue
-                path_relationships = (*relationship_ids, relationship_id)
-                if target in privileged:
-                    evidence.append(
-                        RuleEvidence(
-                            rule=PRIVILEGED_MEMBERSHIP_RULE,
-                            relationship_ids=path_relationships,
-                            source_id=source.id,
-                            target_id=target,
-                            privilege_group=privileged[target],
-                        )
-                    )
-                if target not in visited and objects[target].type.value == "group":
-                    visited.add(target)
-                    queue.append((target, path_relationships, (*object_ids, target)))
+                )
+            if target not in visited and object_types[target] == "group":
+                visited.add(target)
+                queue.append((target, path_relationships, (*object_ids, target)))
+    return evidence, expansions
+
+
+def _sorted_rule_evidence(evidence: list[RuleEvidence]) -> tuple[RuleEvidence, ...]:
     return tuple(
         sorted(
             evidence,
@@ -630,6 +700,67 @@ def evaluate_membership_transitions(dataset: DirectoryDataset) -> tuple[RuleEvid
             ),
         )
     )
+
+
+def evaluate_membership_transitions(dataset: DirectoryDataset) -> tuple[RuleEvidence, ...]:
+    """Return bounded direct or nested membership paths to recognized privileged groups."""
+    _, object_types, adjacency, privileged = _membership_graph(dataset)
+    evidence: list[RuleEvidence] = []
+    expansions = 0
+    for source in sorted(dataset.objects, key=lambda item: item.id):
+        if source.type.value not in PRIVILEGED_MEMBERSHIP_RULE.source_types:
+            continue
+        found, expansions = _expand_to_privileged(
+            source.id,
+            source.id,
+            (),
+            (source.id,),
+            rule=PRIVILEGED_MEMBERSHIP_RULE,
+            adjacency=adjacency,
+            object_types=object_types,
+            privileged=privileged,
+            expansions=expansions,
+        )
+        evidence.extend(found)
+    return _sorted_rule_evidence(evidence)
+
+
+def evaluate_primary_group_transitions(dataset: DirectoryDataset) -> tuple[RuleEvidence, ...]:
+    """Return bounded primary-group paths (direct or nested member_of) to privileged groups."""
+    objects_by_id, object_types, adjacency, privileged = _membership_graph(dataset)
+    evidence: list[RuleEvidence] = []
+    expansions = 0
+    primary_relationships = sorted(
+        (
+            item
+            for item in dataset.relationships
+            if item.type.value == PRIMARY_GROUP_PRIVILEGED_RULE.relationship_type
+        ),
+        key=lambda item: (item.source_id, item.target_id, item.id),
+    )
+    for relationship in primary_relationships:
+        if (
+            relationship.source_id not in objects_by_id
+            or relationship.target_id not in objects_by_id
+        ):
+            continue
+        if object_types[relationship.source_id] not in PRIMARY_GROUP_PRIVILEGED_RULE.source_types:
+            continue
+        if object_types[relationship.target_id] != PRIMARY_GROUP_PRIVILEGED_RULE.target_type:
+            continue
+        found, expansions = _expand_to_privileged(
+            relationship.source_id,
+            relationship.target_id,
+            (relationship.id,),
+            (relationship.source_id, relationship.target_id),
+            rule=PRIMARY_GROUP_PRIVILEGED_RULE,
+            adjacency=adjacency,
+            object_types=object_types,
+            privileged=privileged,
+            expansions=expansions,
+        )
+        evidence.extend(found)
+    return _sorted_rule_evidence(evidence)
 
 
 def evaluate_generic_all_permissions(dataset: DirectoryDataset) -> tuple[PermissionEvidence, ...]:
@@ -950,7 +1081,44 @@ def evaluate_unmodeled_observations(dataset: DirectoryDataset) -> tuple[Unmodele
                     )
                 )
                 continue
-        if relationship.type.value == "force_change_password":
+        if relationship.type.value == "primary_group":
+            source = objects.get(relationship.source_id)
+            target = objects.get(relationship.target_id)
+            if (
+                source is not None
+                and source.type.value not in PRIMARY_GROUP_PRIVILEGED_RULE.source_types
+            ):
+                observations.append(
+                    UnmodeledObservation(
+                        relationship_id=relationship.id,
+                        relationship_type=relationship.type.value,
+                        source_id=relationship.source_id,
+                        target_id=relationship.target_id,
+                        reason=(
+                            f"source type {source.type.value!r} is outside the "
+                            f"{PRIMARY_GROUP_PRIVILEGED_RULE.rule_id} source scope; no "
+                            "primary-group finding was generated"
+                        ),
+                    )
+                )
+            elif (
+                target is not None
+                and target.type.value != PRIMARY_GROUP_PRIVILEGED_RULE.target_type
+            ):
+                observations.append(
+                    UnmodeledObservation(
+                        relationship_id=relationship.id,
+                        relationship_type=relationship.type.value,
+                        source_id=relationship.source_id,
+                        target_id=relationship.target_id,
+                        reason=(
+                            f"target type {target.type.value!r} is outside the "
+                            f"{PRIMARY_GROUP_PRIVILEGED_RULE.rule_id} target scope; no "
+                            "primary-group finding was generated"
+                        ),
+                    )
+                )
+        elif relationship.type.value == "force_change_password":
             target = objects.get(relationship.target_id)
             if target is None or target.type.value not in {"user", "computer"}:
                 observations.append(

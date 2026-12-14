@@ -13,6 +13,7 @@ from lattice.input import validate_value
 from lattice.models import DirectoryDataset
 from lattice.rules import (
     MEMBERSHIP_PATH_REVIEW_RULE,
+    PRIMARY_GROUP_PRIVILEGED_RULE,
     PermissionEvidence,
     RuleEvaluationError,
     RuleEvidence,
@@ -23,6 +24,7 @@ from lattice.rules import (
     evaluate_generic_all_permissions,
     evaluate_generic_write_permissions,
     evaluate_membership_transitions,
+    evaluate_primary_group_transitions,
     evaluate_unconstrained_delegation,
     evaluate_unmodeled_observations,
     evaluate_write_dacl_permissions,
@@ -457,6 +459,7 @@ def generate_findings(dataset: DirectoryDataset, result: AnalysisResult) -> list
             )
         )
     findings.extend(generate_privileged_findings(dataset))
+    findings.extend(generate_primary_group_findings(dataset))
     findings.extend(generate_acl_permission_findings(dataset))
     findings.extend(generate_computer_relationship_findings(dataset))
     findings.extend(generate_unconstrained_delegation_findings(dataset))
@@ -959,6 +962,21 @@ def generate_privileged_findings(dataset: DirectoryDataset) -> list[Finding]:
     return sorted(findings, key=lambda item: item.finding_id)
 
 
+def generate_primary_group_findings(dataset: DirectoryDataset) -> list[Finding]:
+    """Generate findings for observed primary-group paths to recognized privileged groups."""
+    relationship_by_id = {item.id: item for item in dataset.relationships}
+    findings: list[Finding] = []
+    try:
+        transitions = evaluate_primary_group_transitions(dataset)
+    except RuleEvaluationError as exc:
+        raise FindingGenerationError("primary-group membership analysis was truncated") from exc
+    for evidence in transitions:
+        relationships = [relationship_by_id[item] for item in evidence.relationship_ids]
+        finding = _privileged_group_finding(dataset, evidence, relationships)
+        findings.append(finding)
+    return sorted(findings, key=lambda item: item.finding_id)
+
+
 def _privileged_group_finding(
     dataset: DirectoryDataset,
     evidence: RuleEvidence,
@@ -967,6 +985,7 @@ def _privileged_group_finding(
     """Create a deterministic, explicitly qualified finding for one observed transition."""
     objects = {item.id: item for item in dataset.objects}
     member, group = objects[evidence.source_id], objects[evidence.target_id]
+    is_primary_group = evidence.rule.rule_id == PRIMARY_GROUP_PRIVILEGED_RULE.rule_id
     canonical = json.dumps(
         {
             "rule_id": evidence.rule.rule_id,
@@ -976,15 +995,47 @@ def _privileged_group_finding(
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
-    path_assumptions = [
-        (
+    if is_primary_group:
+        lead_assumption = (
+            "This chain begins with an observed primary_group record (for example SharpHound "
+            "PrimaryGroupSID) and does not verify effective token construction."
+        )
+        title = (
+            f"{'Direct' if len(relationships) == 1 else 'Nested'} "
+            f"primary-group membership in {evidence.privilege_group}"
+        )
+        edge_desc = (
+            "a direct primary_group record"
+            if len(relationships) == 1
+            else "a primary_group record with nested member_of edge(s)"
+        )
+        explanation = (
+            f"The input contains {edge_desc} "
+            f"to a group whose SID matches the well-known {evidence.privilege_group} group. "
+            "Primary-group membership alone does not prove effective token construction, "
+            "account enablement, or exploitability."
+        )
+        mode = AnalysisMode.STRUCTURAL
+    else:
+        lead_assumption = (
             "Every edge in this path is an observed direct membership record; nested membership "
             "is potential effective membership only."
             if len(relationships) > 1
             else "This edge is an observed direct membership record."
-        ),
-        *evidence.rule.prerequisites,
-    ]
+        )
+        title = (
+            f"{'Direct' if len(relationships) == 1 else 'Nested'} "
+            f"membership in {evidence.privilege_group}"
+        )
+        explanation = (
+            f"The input contains {'a direct' if len(relationships) == 1 else 'a nested'} member_of "
+            f"membership path to a group whose SID matches the well-known "
+            f"{evidence.privilege_group} group. This is evidence of potential "
+            "administrative group membership, not proof that the account can obtain an active "
+            "token or that the relationship is current."
+        )
+        mode = AnalysisMode.SEMANTICS_AWARE
+    path_assumptions = [lead_assumption, *evidence.rule.prerequisites]
     edges = [
         RelationshipEvidence(
             relationship_id=relationship.id,
@@ -1005,7 +1056,7 @@ def _privileged_group_finding(
         object_ids=[member.id, *(edge.target_id for edge in edges)],
         relationships=edges,
         length=len(edges),
-        mode=AnalysisMode.SEMANTICS_AWARE,
+        mode=mode,
         assumptions=path_assumptions,
     )
     return Finding(
@@ -1013,16 +1064,8 @@ def _privileged_group_finding(
         rule_id=evidence.rule.rule_id,
         rule_version=evidence.rule.version,
         category=FindingCategory.PRIVILEGED_GROUP_MEMBERSHIP,
-        title=(
-            f"{'Direct' if len(edges) == 1 else 'Nested'} membership in {evidence.privilege_group}"
-        ),
-        explanation=(
-            f"The input contains {'a direct' if len(edges) == 1 else 'a nested'} member_of "
-            f"membership path to a group whose SID matches the well-known "
-            f"{evidence.privilege_group} group. This is evidence of potential "
-            "administrative group membership, not proof that the account can obtain an active "
-            "token or that the relationship is current."
-        ),
+        title=title,
+        explanation=explanation,
         source_id=member.id,
         target_id=group.id,
         observed_objects=[
@@ -1030,8 +1073,8 @@ def _privileged_group_finding(
             ObjectEvidence(object_id=group.id, object_type=group.type.value, name=group.name),
         ],
         supporting_paths=[path],
-        relationship_type_signature=[evidence.rule.relationship_type],
-        analysis_mode=AnalysisMode.SEMANTICS_AWARE,
+        relationship_type_signature=sorted({edge.relationship_type for edge in edges}),
+        analysis_mode=mode,
         assumptions=path_assumptions,
         unverified_conditions=list(evidence.rule.prerequisites),
         severity=Severity.UNASSESSED,

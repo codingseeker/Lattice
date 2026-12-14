@@ -10,18 +10,21 @@ from lattice.cli import app
 from lattice.findings import (
     FindingCategory,
     build_report,
+    generate_primary_group_findings,
     generate_privileged_findings,
 )
 from lattice.graph import build_graph
 from lattice.input import validate_value
 from lattice.models import DirectoryDataset
 from lattice.rules import (
+    PRIMARY_GROUP_PRIVILEGED_RULE,
     evaluate_all_extended_rights_permissions,
     evaluate_computer_relationships,
     evaluate_dcsync_permissions,
     evaluate_force_change_password_permissions,
     evaluate_generic_write_permissions,
     evaluate_membership_transitions,
+    evaluate_primary_group_transitions,
     evaluate_unconstrained_delegation,
     evaluate_unmodeled_observations,
     evaluate_write_dacl_permissions,
@@ -600,3 +603,139 @@ def test_unconstrained_delegation_evidence_is_sorted_by_object_id() -> None:
     assert validation.valid and validation.data is not None
     evidence = evaluate_unconstrained_delegation(validation.data)
     assert [item.object_id for item in evidence] == ["SYN-DELEGATED-A", "SYN-DELEGATED-Z"]
+
+
+def test_primary_group_privileged_rule_direct_and_nested_without_member_of_conflation(
+    tmp_path: Path,
+) -> None:
+    user = "S-1-5-21-100-200-300-1001"
+    computer = "S-1-5-21-100-200-300-2001"
+    primary_nested = "SYN-PRIMARY-NESTED"
+    domain_users = "S-1-5-21-100-200-300-513"
+    schema_admins = "S-1-5-21-100-200-300-518"
+    raw = {
+        "schema_version": "1.0",
+        "objects": [
+            {"id": user, "type": "user", "name": "alice@example.test"},
+            {"id": computer, "type": "computer", "name": "SRV01$"},
+            {"id": primary_nested, "type": "group"},
+            {"id": domain_users, "type": "group", "name": "Domain Users"},
+            {"id": DOMAIN_ADMINS, "type": "group", "name": "Domain Admins"},
+            {"id": schema_admins, "type": "group", "name": "Schema Admins"},
+        ],
+        "relationships": [
+            {
+                "id": "SYN-PG-DIRECT",
+                "source_id": user,
+                "target_id": DOMAIN_ADMINS,
+                "type": "primary_group",
+                "provenance": {"source_record_id": "PG-1", "source": "SharpHound users"},
+            },
+            {
+                "id": "SYN-PG-COMP-NESTED",
+                "source_id": computer,
+                "target_id": primary_nested,
+                "type": "primary_group",
+            },
+            {
+                "id": "SYN-NESTED-MEMBER",
+                "source_id": primary_nested,
+                "target_id": schema_admins,
+                "type": "member_of",
+            },
+            {
+                "id": "SYN-PG-NONPRIV",
+                "source_id": user,
+                "target_id": domain_users,
+                "type": "primary_group",
+            },
+        ],
+    }
+    validation = validate_value(raw)
+    assert validation.valid and validation.data is not None
+    dataset = validation.data
+
+    # member_of privileged evaluation must not treat primary_group as member_of:
+    # only the explicit group-to-Schema-Admins member_of edge appears here.
+    assert [item.source_id for item in evaluate_membership_transitions(dataset)] == [primary_nested]
+    assert [item.source_id for item in generate_privileged_findings(dataset)] == [primary_nested]
+
+    pg_evidence = evaluate_primary_group_transitions(dataset)
+    assert len(pg_evidence) == 2
+    assert pg_evidence[0].rule == PRIMARY_GROUP_PRIVILEGED_RULE
+    assert pg_evidence[0].source_id == user
+    assert pg_evidence[0].relationship_ids == ("SYN-PG-DIRECT",)
+    assert pg_evidence[1].source_id == computer
+    assert pg_evidence[1].relationship_ids == ("SYN-PG-COMP-NESTED", "SYN-NESTED-MEMBER")
+    assert evaluate_unmodeled_observations(dataset) == ()
+
+    findings = generate_primary_group_findings(dataset)
+    assert len(findings) == 2
+    direct_finding = next(item for item in findings if item.source_id == user)
+    nested_finding = next(item for item in findings if item.source_id == computer)
+    assert direct_finding.relationship_type_signature == ["primary_group"]
+    assert nested_finding.relationship_type_signature == ["member_of", "primary_group"]
+    assert any("token" in item.lower() for item in direct_finding.limitations)
+
+    source = tmp_path / "primary_group.json"
+    source.write_text(json.dumps(raw), encoding="utf-8")
+    analyze_res = CliRunner().invoke(
+        app,
+        ["analyze", str(source), "--source", computer, "--target", schema_admins],
+    )
+    assert analyze_res.exit_code == 0, analyze_res.output
+    assert "Recognized primary-group privileged memberships: 2" in analyze_res.output
+    assert "evidence=SYN-PG-COMP-NESTED,SYN-NESTED-MEMBER" in analyze_res.output
+
+    # Semantics-aware mode excludes primary_group edges rather than conflating them with member_of.
+    sem = analyze_paths(build_graph(dataset), user, [DOMAIN_ADMINS], mode="semantics-aware")
+    assert sem.paths == ()
+    assert any(item.relationship_id == "SYN-PG-DIRECT" for item in sem.excluded_relationships)
+
+
+def test_primary_group_out_of_scope_endpoints_fail_closed_and_surface_unmodeled() -> None:
+    bad_source = validate_value(
+        {
+            "schema_version": "1.0",
+            "objects": [{"id": "G1", "type": "group"}, {"id": "G2", "type": "group"}],
+            "relationships": [
+                {"id": "PG-1", "source_id": "G1", "target_id": "G2", "type": "primary_group"}
+            ],
+        }
+    )
+    assert not bad_source.valid
+    assert bad_source.errors[0].code == "invalid_relationship_endpoint_type"
+
+    bad_target = validate_value(
+        {
+            "schema_version": "1.0",
+            "objects": [{"id": "U1", "type": "user"}, {"id": "C1", "type": "computer"}],
+            "relationships": [
+                {"id": "PG-2", "source_id": "U1", "target_id": "C1", "type": "primary_group"}
+            ],
+        }
+    )
+    assert not bad_target.valid
+    assert bad_target.errors[0].code == "invalid_relationship_endpoint_type"
+
+    # Even if validation is bypassed via direct model construction, rule evaluation skips it
+    # and unmodeled reporting surfaces it explicitly.
+    bypassed = DirectoryDataset.model_validate(
+        {
+            "schema_version": "1.0",
+            "objects": [{"id": "G1", "type": "group"}, {"id": DOMAIN_ADMINS, "type": "group"}],
+            "relationships": [
+                {
+                    "id": "PG-BYPASS",
+                    "source_id": "G1",
+                    "target_id": DOMAIN_ADMINS,
+                    "type": "primary_group",
+                }
+            ],
+        }
+    )
+    assert evaluate_primary_group_transitions(bypassed) == ()
+    unmodeled = evaluate_unmodeled_observations(bypassed)
+    assert len(unmodeled) == 1
+    assert unmodeled[0].relationship_id == "PG-BYPASS"
+    assert "LATTICE-AD-PRIMARY-GROUP-PRIV-001" in unmodeled[0].reason

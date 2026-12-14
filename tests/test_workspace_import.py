@@ -662,3 +662,112 @@ def test_failed_import_removes_partial_dataset_and_keeps_index_unchanged(
     destination = workspace_path() / "datasets" / "partial_users"
     assert not destination.exists()
     assert json.loads((workspace_path() / "workspace.json").read_text())["datasets"] == []
+
+
+def test_import_primary_group_sid_preserves_provenance_and_rejects_malformed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user_id = "S-1-5-21-100-200-300-1001"
+    computer_id = "S-1-5-21-100-200-300-2001"
+    domain_admins = "S-1-5-21-100-200-300-512"
+    domain_computers = "S-1-5-21-100-200-300-515"
+    archive_path = tmp_path / "primary_group.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr(
+            "pg_users.json",
+            json.dumps(
+                {
+                    "meta": {"type": "users", "version": 6},
+                    "data": [
+                        {
+                            "ObjectIdentifier": user_id,
+                            "ObjectType": "user",
+                            "PrimaryGroupSID": domain_admins,
+                            "Properties": {"name": "pg-admin@example.test"},
+                        },
+                        {
+                            "ObjectIdentifier": "S-1-5-21-100-200-300-1002",
+                            "ObjectType": "user",
+                            "PrimaryGroupSID": None,
+                        },
+                        {
+                            "ObjectIdentifier": "S-1-5-21-100-200-300-1003",
+                            "ObjectType": "user",
+                            "PrimaryGroupSID": 513,
+                        },
+                        {
+                            "ObjectIdentifier": "S-1-5-21-100-200-300-1004",
+                            "ObjectType": "user",
+                            "PrimaryGroupSID": "   ",
+                        },
+                        {
+                            "ObjectIdentifier": "S-1-5-21-100-200-300-1005",
+                            "ObjectType": "user",
+                            "PrimaryGroupSID": f" {domain_admins} ",
+                        },
+                        {
+                            "ObjectIdentifier": "S-1-5-21-100-200-300-1006",
+                            "ObjectType": "user",
+                            "PrimaryGroupSID": "S-1-5-21-100-200-300-1006",
+                        },
+                    ],
+                }
+            ),
+        )
+        archive.writestr(
+            "pg_computers.json",
+            json.dumps(
+                {
+                    "meta": {"type": "computers", "version": 6},
+                    "data": [
+                        {
+                            "ObjectIdentifier": computer_id,
+                            "ObjectType": "computer",
+                            "PrimaryGroupSID": domain_computers,
+                        }
+                    ],
+                }
+            ),
+        )
+        archive.writestr(
+            "pg_groups.json",
+            json.dumps(
+                {
+                    "meta": {"type": "groups", "version": 6},
+                    "data": [
+                        {
+                            "ObjectIdentifier": domain_admins,
+                            "ObjectType": "group",
+                            "PrimaryGroupSID": domain_computers,
+                        }
+                    ],
+                }
+            ),
+        )
+
+    imported = import_collection(archive_path)
+    # 5 invalid PrimaryGroupSID records: 513 (int), "   " (blank), padded whitespace, self-ref,
+    # and PrimaryGroupSID on a group record. PrimaryGroupSID=None is valid/absent.
+    assert imported.metadata["invalid_records"] == 5
+
+    pg_edges = [rel for rel in imported.dataset.relationships if rel.type.value == "primary_group"]
+    member_edges = [rel for rel in imported.dataset.relationships if rel.type.value == "member_of"]
+    assert member_edges == []
+    assert {(rel.source_id, rel.target_id) for rel in pg_edges} == {
+        (user_id, domain_admins),
+        (computer_id, domain_computers),
+    }
+    for rel in pg_edges:
+        assert rel.provenance is not None
+        assert "PrimaryGroupSID" in (rel.provenance.source or "")
+
+    for key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        monkeypatch.setenv(key, str(tmp_path / key))
+    initialize()
+    runner = CliRunner()
+    assert runner.invoke(app, ["import", str(archive_path)]).exit_code == 0
+    findings_doc = json.loads(runner.invoke(app, ["--json", "findings"]).stdout)
+    assert len(findings_doc["findings"]) == 1
+    assert findings_doc["findings"][0]["rule_id"] == "LATTICE-AD-PRIMARY-GROUP-PRIV-001"
+    assert findings_doc["findings"][0]["source_id"] == user_id
+    assert findings_doc["findings"][0]["target_id"] == domain_admins
