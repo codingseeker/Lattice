@@ -405,7 +405,7 @@ def import_data(
         f"Imported {len(imported.dataset.objects)} objects and "
         f"{len(imported.dataset.relationships)} relationships as {dataset_name}."
     )
-    typer.echo(f"Next: lattice inspect {dataset_name}")
+    typer.echo(f"Next: lattice inspect --dataset {dataset_name}")
 
 
 @app.command()

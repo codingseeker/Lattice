@@ -6,7 +6,7 @@ A modeled path is an analytical result, not evidence that a path is exploitable 
 
 ## Validate a dataset
 
-Lattice 0.1 accepts schema version 1.0 JSON with `user`, `group`, `computer`, and `domain` objects and the documented relationship allowlist (`member_of`, selected ACL rights, replication rights, computer/session relationships, and delegation observations). See [`docs/data-model.md`](docs/data-model.md) and the synthetic example at [`fixtures/synthetic/valid.json`](fixtures/synthetic/valid.json).
+Lattice accepts schema version 1.0 JSON with `user`, `group`, `computer`, `domain`, `ou`, and `gpo` objects and the documented relationship allowlist (`member_of`, `primary_group`, `contains`, `gpo_link`, `domain_trust`, selected ACL rights, replication rights, computer/session relationships, and delegation observations). See [`docs/data-model.md`](docs/data-model.md) and the synthetic example at [`fixtures/synthetic/valid.json`](fixtures/synthetic/valid.json).
 
 ```bash
 lattice validate fixtures/synthetic/valid.json
@@ -25,7 +25,7 @@ Validation is offline and checks the schema, identifiers, duplicate IDs, and rel
 
 ## Private workspace and SharpHound import
 
-Lattice can create a user-owned workspace under `$XDG_DATA_HOME/lattice/workspaces/default` (or `~/.local/share/lattice/workspaces/default`) and private application directories under the XDG config, data, cache, and state roots. Set `LATTICE_WORKSPACE` to select a workspace name. Current ingestion accepts SharpHound collection format versions 5 and 6 category JSON files (`*_users.json`, `*_groups.json`, `*_computers.json`, or `*_domains.json`) or ZIP archives containing one file for each category. The importer stores IDs, names, object types, direct group membership, typed computer `AdminTo`, `CanRDP`, `ExecuteDCOM`, `CanPSRemote`, and `HasSession` evidence, constrained and resource-based delegation observations (`AllowedToDelegate` and `AllowedToAct`), and selected typed ACL evidence (`GenericAll`, `GenericWrite`, `WriteDacl`, `WriteOwner`, `ForceChangePassword`, `AllExtendedRights`, `GetChanges`, and `GetChangesAll`); other attributes, including secret-bearing values, are discarded. GenericAll, GenericWrite, WriteDacl, WriteOwner, and AllExtendedRights targeting supported objects and ForceChangePassword targeting modeled user or computer objects produce evidence-backed access-review findings. A qualified replication-rights review finding requires both `GetChanges` and `GetChangesAll` records for the same principal and modeled domain. Computer access, session, and delegation evidence produce versioned review leads; none of these findings asserts effective access or a validated attack path. A `true` unconstrained-delegation property on a user or computer produces a qualified review finding. Import records a SHA-256 source identity and per-category manifest in `collection.json`; raw source records are not persisted because they can contain secrets. Use `lattice inspect` to see imported categories, missing coverage, source identity, and snapshot limitations. ADCS, Group Policy, trusts, token construction, and effective ACL analysis remain unsupported; observed records outside implemented rule scope are reported explicitly rather than silently ignored.
+Lattice can create a user-owned workspace under `$XDG_DATA_HOME/lattice/workspaces/default` (or `~/.local/share/lattice/workspaces/default`) and private application directories under the XDG config, data, cache, and state roots. Set `LATTICE_WORKSPACE` to select a workspace name. Current ingestion accepts SharpHound collection format versions 5 and 6 category JSON files (`*_users.json`, `*_groups.json`, `*_computers.json`, `*_domains.json`, `*_ous.json`, `*_gpos.json`) or ZIP archives containing category files. The importer stores IDs, names, object types, `PrimaryGroupSID` assignments, OU/GPO structural scope (`Links`, `ChildObjects`, `blocksinheritance`), domain `Trusts`, direct group membership, typed computer `AdminTo`, `CanRDP`, `ExecuteDCOM`, `CanPSRemote`, and `HasSession` evidence, constrained and resource-based delegation observations (`AllowedToDelegate` and `AllowedToAct`), and selected typed ACL evidence (`GenericAll`, `GenericWrite`, `WriteDacl`, `WriteOwner`, `ForceChangePassword`, `AllExtendedRights`, `GetChanges`, and `GetChangesAll`); other attributes, including secret-bearing values, are discarded. All supported review rules produce qualified leads without claiming effective access or a validated attack path; `LATTICE-AD-PRIMARY-GROUP-PRIV-001` surfaces privileged primary-group assignments, `LATTICE-AD-GPO-LINK-SCOPE-001` surfaces GPO links targeting domains or privileged OUs, and `LATTICE-AD-DOMAIN-TRUST-001` surfaces cross-domain trust metadata with explicit uncertainty when fields are omitted. Import records a SHA-256 source identity and per-category manifest in `collection.json`; raw source records are not persisted because they can contain secrets. Use `lattice inspect` to see imported categories, missing core coverage, source identity, and snapshot limitations. Effective GPO/WMI/RSOP evaluation, ADCS, effective token construction, live trust enforcement, and effective ACL analysis remain unsupported; observed records outside implemented rule scope are reported explicitly rather than silently ignored.
 
 ```bash
 lattice init
@@ -36,9 +36,13 @@ lattice investigation create --title "Exposure review" --dataset collection
 lattice investigation status INV-... --status active --note "Triage started"
 lattice compare SNP-... SNP-... --source S-1-... --target S-1-... --investigation INV-...
 lattice investigation export INV-... --output bundle.json
+lattice investigation verify-bundle bundle.json --workspace
+lattice investigation report INV-... --format markdown --output inv-report.md
+lattice workspace backup ./ws-backup
+lattice workspace verify-backup ./ws-backup
 lattice report collection --source S-1-... --target S-1-... --format json --record-run
 lattice run list
-lattice inspect
+lattice inspect --dataset collection
 lattice status
 lattice doctor
 ```
@@ -57,4 +61,4 @@ Lattice processes local files without making network requests. Input datasets an
 
 Requires Python 3.11 or newer. Install the package and development tools with `python -m pip install -e '.[dev]'`. The `lattice` command and `python -m lattice` entry point are provided. Project design and limitations are in `docs/`.
 
-Install development dependencies with `python -m pip install -e '.[dev]'`; run checks with `pytest`, `ruff check .`, `ruff format --check .`, and `mypy src`. CI also runs a Python 3.11–3.14 test matrix, dependency auditing, and secret scanning with read-only permissions; see [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Release validation steps and current verification gaps are in [docs/release-checklist.md](docs/release-checklist.md).
+Install development dependencies with `python -m pip install -e '.[dev]'`; run checks with `pytest`, `ruff check .`, `ruff format --check .`, and `mypy src tests`. CI also runs a Python 3.11–3.14 test matrix, dependency auditing, and secret scanning with read-only permissions; see [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Release validation steps and current verification gaps are in [docs/release-checklist.md](docs/release-checklist.md).

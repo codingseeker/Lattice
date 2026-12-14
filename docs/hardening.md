@@ -20,7 +20,11 @@
 | Path length | default 8, maximum 32 |
 | Returned paths | default 100, maximum 10,000 |
 | Relationship expansions | default 100,000, maximum 1,000,000 |
-| Serialized report or OpenGraph export | 32 MiB |
+| Serialized report, bundle, investigation report, or OpenGraph export | 32 MiB |
+| SharpHound ZIP / JSON category limits | 256 MiB archive, 64 MiB per JSON file, 256 MiB total uncompressed, 2,048 ZIP entries, 200× ratio, 100,000 records/category |
+| Workspace lifecycle entity / run JSON | 4 MiB per entity/registry/investigation; 40 MiB per recorded run |
+| Investigation bundle caps | 100 snapshots, 500 runs/comparisons, 5,000 findings, 1,000 annotations |
+| Workspace backup / manifest limits | 16 MiB manifest, 50,000 files, 512 MiB total backed-up bytes |
 
 These are implementation safety bounds, not promises that every dataset at the maximum will fit available system memory. Analysis is bounded, and a result can report that its path or expansion cap was reached. The 64-character echo bound applies to Pydantic location components and duplicate-JSON-key text; semantic diagnostic messages can include object IDs up to the schema's 256-character limit.
 
@@ -97,7 +101,7 @@ with the `unsupported_input_type` diagnostic before their contents are read.
 
 ## CI security gates
 
-The repository CI workflow (`.github/workflows/ci.yml`) runs the test suite on Python 3.11–3.14, Ruff lint (including the `S` security rules), formatting, strict mypy, `pip check`, `pip-audit` against the resolved environment, and checksum-verified `gitleaks` scans of Git history and the working tree. GitHub Actions are pinned to reviewed tag commits and the workflow has read-only `contents` permission. These checks reduce known classes of supply-chain and secret-exposure risk; passing them does not prove the application is secure, and CI does not replace the release checklist or human review.
+The repository CI workflow (`.github/workflows/ci.yml`) runs the test suite on Python 3.11–3.14, Ruff lint (including the `S` security rules), formatting, strict `mypy src tests`, `pip check`, `pip-audit` against the resolved environment, and checksum-verified `gitleaks` scans of Git history and the working tree. GitHub Actions are pinned to reviewed tag commits and the workflow has read-only `contents` permission. These checks reduce known classes of supply-chain and secret-exposure risk; passing them does not prove the application is secure, and CI does not replace the release checklist or human review.
 
 ## Synthetic pipeline benchmark
 

@@ -9,28 +9,33 @@ no network requests and has no server, database, authentication system,
 session store, WebSocket endpoint, multi-user workspace, reverse proxy, or
 container deployment.
 
-The security-relevant boundaries are therefore local: an untrusted dataset
-crosses into the parser, derived analysis crosses into report/export writers,
-and the operator's filesystem and terminal receive potentially sensitive or
-hostile text. Controls for web authentication, session lifecycle, workspace
-isolation, WebSocket subscription authorization, CSRF, cookies, SQL roles and
-transactions, container hardening, and backup/restore are **not applicable to
-the current code** because those components do not exist. They become required
-scope if a service or multi-user deployment is added; see the roadmap.
+The security-relevant boundaries are therefore local: untrusted dataset or
+SharpHound JSON/ZIP inputs cross into bounded parsers/importers, private state
+persists in a single-user `0700`/`0600` JSON workspace with atomic writes and
+deterministic `workspace backup`/`verify-backup` directories, derived analysis and
+investigation syntheses (`investigate`, `compare`, `investigation export`,
+`investigation verify-bundle`, `investigation report`, `export`) cross into
+bounded serializers and atomic file writers, and the operator's filesystem and
+terminal receive potentially sensitive or hostile text. Controls for web
+authentication, session lifecycle, multi-user workspace isolation, SQL roles
+and transactions, WebSocket subscriptions, CSRF, cookies, and container
+hardening are **non-goals and not applicable to the current single-user CLI**
+because no network server, database, or multi-tenant runtime exists.
 
-This document covers the implementation as verified on 2026-10-30. It does not
-certify the application or establish real-world Active Directory correctness.
+This document reflects the `v0.4.0` implementation as verified on 2026-12-14. It
+does not certify the application or establish real-world Active Directory
+correctness.
 
 ## Assets
 
 | Asset | Why it matters | Current handling |
 | --- | --- | --- |
-| Input datasets | May contain real identity names, object IDs, group membership, organizational structure, and provenance text | Read locally from regular files with a 10 MiB cap; never uploaded; not encrypted by Lattice |
-| Generated reports and exports | Repeat input evidence and may be shared outside the analysis host | Deterministic local files with owner-only temporary permissions; 32 MiB cap |
-| Evidence integrity | Analysts must distinguish supplied records from modeled conclusions | Canonical input SHA-256 fingerprint; exact relationship evidence; explicit assumptions and limitations |
-| Analysis conclusions | A path may be misread as an exploit or current-state fact | Typed interpretation labels; `not_modeled` security transitions; `unverified` environment status |
+| Input datasets & SharpHound archives | May contain identity names, SIDs, permissions, OU/GPO/trust metadata, and secret-bearing source fields | Regular-file 10 MiB JSON / 256 MiB ZIP (200× ratio, 2,048 entries, 64 MiB JSON) caps; UTF-8 BOM handled; raw SharpHound source records discarded after SHA-256 manifest; not uploaded or encrypted by Lattice |
+| Private JSON workspace (`workspace.json`, `registry.json`, `datasets/`, `investigations/`, `runs/`, `investigations.json`) | Stores normalized evidence, immutable run provenance, investigation history, and separate analyst annotations | Owner-only `0700` dirs / `0600` atomic writes under XDG paths; symlink refusal; `doctor` verifies structure, permissions, and SHA-256 fingerprints; offline `workspace backup` and read-only `verify-backup` |
+| Generated reports, bundles, and exports | Repeat input evidence and findings and may be shared outside the analysis host | Deterministic local files with owner-only temporary permissions; 32 MiB cap (`MAX_REPORT_BYTES`); `verify-bundle` checks schema, non-finite numbers, cross-references, and optional `--workspace` SHA-256 match |
+| Analysis conclusions | A path, GPO link, or trust record may be misread as exploitability or live effective policy | Typed interpretation labels; `unassessed`/`limited`/`context_required`; explicit unmodeled observations and limitations |
 | Local output paths | `--force` can replace files on the operator's host | Private staging; descriptor-relative publication; non-regular destinations refused; symlinks replaced rather than followed; replacement restricted by the documented directory trust predicate |
-| Developer and CI supply chain | A compromised dependency or workflow could alter released code or expose credentials | Bounded dependency ranges; CI dependency audit, secret scan, pinned Actions, read-only permissions |
+| Developer and CI supply chain | A compromised dependency or workflow could alter released code or expose credentials | Bounded dependency ranges; CI dependency audit, secret scan, pinned Actions, read-only permissions, `mypy src tests` |
 | Repository secrets | CI or local credentials must not enter commits or logs | `.env*` ignored; CI uses no repository secrets; gitleaks scans history and working tree |
 
 ## Trust boundaries
@@ -73,6 +78,8 @@ certify the application or establish real-world Active Directory correctness.
 | S-11 | Stale or incomplete evidence is treated as current fact | Fingerprint, provenance preservation, truncation flags, and snapshot identity/completeness metadata | No live verification; freshness is unknown unless the source provides it. |
 | S-12 | Dense graphs or adversarial branching exhaust CPU or memory | Graph, path length, returned path, expansion, and output caps; truncation is explicit | Simple-path enumeration can still be exponential within the caps. Benchmarks are synthetic. |
 | S-13 | An operator or automation supplies a FIFO, socket, device, or directory instead of a dataset, causing a blocking open or unintended local reads | Named paths accept regular files only; the path is opened with `O_NONBLOCK` where available and the descriptor is validated with `fstat()` before any read. The explicit `-` argument reads bounded bytes from standard input instead of opening a path. | Fixed as L-05. On a platform without `O_NONBLOCK`, a narrow path-replacement race could still wait during open. Covered by `tests/test_input.py`. |
+| S-14 | A hostile SharpHound ZIP archive attempts decompression bombs, path traversal (`..` / drive letters), symlink extraction, BOM/null/surrogate crashes, or secret exfiltration via raw attribute retention | `sharphound.py` never extracts ZIP entries to disk; enforces regular-file checks, compression-ratio/size/entry caps, traversal/symlink rejection, strict `utf-8-sig` + non-finite/int bounds, fail-closed `invalid_records` accounting, and stores only normalized schema 1.0 + SHA-256 manifest | Bounded corpus & ZIP checks in `tests/test_workspace_import.py`, `tests/test_release_remediation.py`, and `tests/test_sharphound_corpus.py`. |
+| S-15 | An attacker or misconfigured backup/bundle tampers with persisted workspace files, substitutes symlinks/traversal entries, injects `NaN`/untracked files, or corrupts snapshot provenance | `workspace backup` copies only allowlisted private state with atomic `0700`/`0600` staging; `workspace verify-backup` and `investigation verify-bundle [--workspace]` operate strictly read-only, reject symlinks/traversal/broad permissions/non-finite numbers/untracked files, and check SHA-256 digests and internal references | Covered by `tests/test_workspace_backup.py` and `tests/test_track_c.py`. At-rest encryption and live-workspace OS-level user isolation depend on host filesystem controls. |
 
 ## Confirmed findings
 
@@ -143,7 +150,7 @@ claimed.
 | --- | --- | --- |
 | V1 Encoding and Sanitization | Applicable | Diagnostics escape terminal controls, bidi, zero-width/separator, and surrogate characters; JSON serialization disables NaN/Infinity and is not altered by terminal escaping; terminal output remains untrusted text. |
 | V2 Validation and Business Logic | Applicable | Strict schema, duplicate/reference checks, bounded analysis, explicit truncation, and evidence cross-checks. |
-| V5 File Handling | Applicable | Bounded reads from regular files only; nonblocking open and `fstat()` validation; private staging and descriptor-relative owner-only report publication on Linux/POSIX; non-regular destinations refused; symlinks followed for input but not for writes; replacement of an existing destination restricted to directories no untrusted principal can race. Input and output paths remain caller-selected. |
+| V5 File Handling | Applicable | Bounded reads from regular files and in-memory ZIPs; nonblocking open and `fstat()` validation; `0700`/`0600` private XDG workspace and backups; symlink/traversal refusal in workspace, backups, and bundles; private staging and descriptor-relative publication on Linux/POSIX; replacement trust gate. Input and output paths remain caller-selected. |
 | V6 Authentication / V7 Session Management / V8 Authorization | Not applicable | No authentication, sessions, or authorization components exist. A service deployment requires a new review. |
 | V9 Self-contained Tokens / V10 OAuth and OIDC | Not applicable | No tokens or external identity providers. |
 | V11 Cryptography | Partial | SHA-256 is used for input/report fingerprints; no encryption or signing. |
@@ -153,23 +160,24 @@ claimed.
 | V15 Secure Coding and Architecture | Applicable | Typed models, revalidation at public boundaries, strict lint/type checks, regression tests, and explicit evidence limitations. |
 | V16 Logging and Monitoring | Not applicable / future | No audit log in the local CLI; diagnostics are bounded and escaped. A service needs structured audit events. |
 
+## Explicit non-goals
+
+The following are intentionally outside Lattice's local CLI threat model and are
+absent by design:
+
+- **No network collection or telemetry:** no LDAP/AD queries, Kerberos/SMB traffic, update checks, or external HTTP calls.
+- **No database server or multi-user service:** JSON workspace files only; no SQLite, API server, GUI, sessions, RBAC, or multi-writer locking.
+- **No at-rest encryption or artifact signing:** filesystem permissions (`0700`/`0600`) and SHA-256 integrity manifests protect against accidental exposure and undetected modification, not a host-root compromise or storage theft.
+
 ## Verification methods
 
-Executed in this repository on 2026-10-30 unless noted:
+Executed locally in this repository on 2026-12-14 (see [release-checklist.md](release-checklist.md) for current gate counts and packaging checks):
 
-- `python -m pytest -q` — full suite, including the security regression tests.
-- Deterministic report-writer injection tests for late FIFO swaps, staging-name
-  substitution, descriptor-relative publication arguments, cleanup, and the
-  replacement trust matrix; no timing-based race tests are used.
-- `ruff check .` — includes `S` security rules after this change.
-- `ruff format --check .` and `mypy src`.
-- `pip-audit 2.10.1` against the resolved repository environment.
-- `gitleaks 8.30.1 git` and `gitleaks 8.30.1 dir` against the repository.
-- Manual inspection of the report writer's symlink, FIFO, and permission
-  behavior; the same behavior is covered by tests.
-
-The CI workflow itself was validated for YAML syntax locally but not executed
-on GitHub Actions in this environment. No claim is made that CI has passed.
+- `.venv/bin/python -m pytest -q` — full suite including security, bundle-verification, backup/tamper, SharpHound corpus, and scale-limit tests (`tests/test_security_regressions.py` has 2 environment-gated root/device-node skips under unprivileged user namespaces).
+- Deterministic report-writer injection tests for late FIFO swaps, staging-name substitution, descriptor-relative publication arguments, cleanup, and the replacement trust matrix; no timing-based race tests are used.
+- `.venv/bin/ruff check .` (including `S` security rules), `.venv/bin/ruff format --check .`, `.venv/bin/mypy src tests` (strict parity), and `.venv/bin/pip check`.
+- Scale stress runs via `benchmarks/benchmark_pipeline.py --sizes 100,1000,5000,10000 --repeats 3 --shapes star,branching` and `benchmarks/evaluate_scenarios.py`.
+- CI additionally configures pinned Actions, read-only permissions, Python 3.11–3.14 test matrix, `pip-audit`, and `gitleaks` (note: external advisory DB and GitHub Actions cloud execution are not run inside the offline sandbox).
 
 ## Residual limitations
 
