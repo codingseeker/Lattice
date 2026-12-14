@@ -21,6 +21,9 @@ dev = [
     "ruff>=0.8,<1",
     "types-networkx>=3.4,<4",
 ]
+reports = [
+    "reportlab>=4.2,<5",
+]
 
 [project.scripts]
 lattice = "lattice.cli:app"

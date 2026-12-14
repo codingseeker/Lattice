@@ -16,6 +16,7 @@ from lattice.models import (
     MAX_RELATIONSHIPS,
     DirectoryDataset,
     DirectoryObject,
+    RelationshipType,
 )
 
 MAX_INPUT_BYTES = 10 * 1024 * 1024
@@ -23,6 +24,26 @@ MAX_DIAGNOSTICS = 100
 MAX_JSON_DEPTH = 128
 MAX_INT_DIGITS = 4096
 MAX_DIAGNOSTIC_ECHO_CHARS = 64
+MAX_ESCAPED_DIAGNOSTIC_CHARS = 4096
+_COMPUTER_RELATIONSHIP_TYPES = {
+    RelationshipType.ADMIN_TO,
+    RelationshipType.CAN_RDP,
+    RelationshipType.CAN_DCOM,
+    RelationshipType.CAN_PS_REMOTE,
+    RelationshipType.HAS_SESSION,
+}
+_REPLICATION_RELATIONSHIP_TYPES = {
+    RelationshipType.DCSYNC_GET_CHANGES,
+    RelationshipType.DCSYNC_GET_CHANGES_ALL,
+}
+_DELEGATION_RELATIONSHIP_TYPES = {
+    RelationshipType.ALLOWED_TO_DELEGATE,
+    RelationshipType.ALLOWED_TO_ACT,
+}
+_DELEGATION_SOURCE_TYPES = {
+    RelationshipType.ALLOWED_TO_DELEGATE: {"user", "computer"},
+    RelationshipType.ALLOWED_TO_ACT: {"user", "group", "computer"},
+}
 
 
 def _input_open_flags() -> int:
@@ -50,11 +71,17 @@ def _escape_diagnostic_text(value: str) -> str:
     controls can visually reorder text, zero-width formatting characters can
     hide or alter displayed identifiers, line and paragraph separators can
     break report lines, and lone surrogates can raise encoding errors when a
-    terminal writes the diagnostic. The escaped form is printable and
-    deterministic.
+    terminal writes the diagnostic. The escaped form is printable, bounded,
+    and deterministic so an adversarial path or message cannot flood a
+    terminal or log.
     """
     escaped: list[str] = []
+    length = 0
+    truncated = False
     for character in value:
+        if length >= MAX_ESCAPED_DIAGNOSTIC_CHARS:
+            truncated = True
+            break
         code = ord(character)
         if (
             code < 0x20
@@ -67,12 +94,17 @@ def _escape_diagnostic_text(value: str) -> str:
             or 0xD800 <= code <= 0xDFFF
         ):
             if code <= 0xFF:
-                escaped.append(f"\\x{code:02x}")
+                text = f"\\x{code:02x}"
             else:
-                escaped.append(f"\\u{code:04x}")
+                text = f"\\u{code:04x}"
         else:
-            escaped.append(character)
-    return "".join(escaped)
+            text = character
+        escaped.append(text)
+        length += len(text)
+    result = "".join(escaped)
+    if truncated:
+        return result + "..."
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -379,26 +411,90 @@ def _semantic_diagnostics(dataset: DirectoryDataset) -> tuple[Diagnostic, ...]:
                 )
         source_object = objects_by_id.get(relationship.source_id)
         target_object = objects_by_id.get(relationship.target_id)
-        if source_object is not None and source_object.type.value not in {
-            "user",
-            "group",
-            "computer",
-        }:
+        relationship_type = relationship.type
+        is_membership = relationship_type is RelationshipType.MEMBER_OF
+        is_computer_relationship = relationship_type in _COMPUTER_RELATIONSHIP_TYPES
+        is_replication_relationship = relationship_type in _REPLICATION_RELATIONSHIP_TYPES
+        is_delegation_relationship = relationship_type in _DELEGATION_RELATIONSHIP_TYPES
+        principal_types = {"user", "group", "computer"}
+        allowed_source_types = _DELEGATION_SOURCE_TYPES.get(relationship_type, principal_types)
+        if source_object is not None and (
+            source_object.type.value not in principal_types
+            if is_membership or is_computer_relationship or is_replication_relationship
+            else source_object.type.value not in allowed_source_types
+            if is_delegation_relationship
+            else source_object.type.value not in {*principal_types, "domain"}
+        ):
             errors.append(
                 Diagnostic(
                     "invalid_relationship_endpoint_type",
                     "error",
                     f"{base}.source_id",
-                    "member_of source must be a user, group, or computer object",
+                    (
+                        "member_of source must be a user, group, or computer object"
+                        if is_membership
+                        else (
+                            "computer relationship source must be a user, group, or computer object"
+                            if is_computer_relationship
+                            else (
+                                "replication-right source must be a user, group, or computer object"
+                                if is_replication_relationship
+                                else (
+                                    "delegation source type is not supported for this relationship"
+                                    if is_delegation_relationship
+                                    else "permission source must be a supported principal object"
+                                )
+                            )
+                        )
+                    ),
                 )
             )
-        if target_object is not None and target_object.type.value != "group":
+        if is_membership and target_object is not None and target_object.type.value != "group":
             errors.append(
                 Diagnostic(
                     "invalid_relationship_endpoint_type",
                     "error",
                     f"{base}.target_id",
                     "member_of target must be a group object",
+                )
+            )
+        if (
+            is_computer_relationship
+            and target_object is not None
+            and target_object.type.value != "computer"
+        ):
+            errors.append(
+                Diagnostic(
+                    "invalid_relationship_endpoint_type",
+                    "error",
+                    f"{base}.target_id",
+                    "computer relationship target must be a computer object",
+                )
+            )
+        if (
+            is_replication_relationship
+            and target_object is not None
+            and target_object.type.value != "domain"
+        ):
+            errors.append(
+                Diagnostic(
+                    "invalid_relationship_endpoint_type",
+                    "error",
+                    f"{base}.target_id",
+                    "replication-right target must be a domain object",
+                )
+            )
+        if (
+            is_delegation_relationship
+            and target_object is not None
+            and target_object.type.value != "computer"
+        ):
+            errors.append(
+                Diagnostic(
+                    "invalid_relationship_endpoint_type",
+                    "error",
+                    f"{base}.target_id",
+                    "delegation relationship target must be a computer object",
                 )
             )
         key = (relationship.source_id, relationship.target_id, relationship.type.value)

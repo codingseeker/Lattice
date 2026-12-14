@@ -6,7 +6,7 @@ A modeled path is an analytical result, not evidence that a path is exploitable 
 
 ## Validate a dataset
 
-Lattice 0.1 accepts schema version 1.0 JSON with `user`, `group`, `computer`, and `domain` objects and explicit `member_of` relationships. See [`docs/data-model.md`](docs/data-model.md) and the synthetic example at [`fixtures/synthetic/valid.json`](fixtures/synthetic/valid.json).
+Lattice 0.1 accepts schema version 1.0 JSON with `user`, `group`, `computer`, and `domain` objects and the documented relationship allowlist (`member_of`, selected ACL rights, replication rights, computer/session relationships, and delegation observations). See [`docs/data-model.md`](docs/data-model.md) and the synthetic example at [`fixtures/synthetic/valid.json`](fixtures/synthetic/valid.json).
 
 ```bash
 lattice validate fixtures/synthetic/valid.json
@@ -19,9 +19,29 @@ lattice export fixtures/synthetic/valid.json --output opengraph.json
 lattice validate - < fixtures/synthetic/valid.json
 ```
 
-Named input paths must resolve to regular files. Use `-` as the input argument to read one UTF-8 JSON document from standard input; standard input is subject to the same 10 MiB limit, and malformed or invalid input is reported with the normal exit codes.
+Named input paths must resolve to regular files. Use `-` as the input argument to read one UTF-8 JSON document from standard input; standard input is subject to the same 10 MiB limit, and malformed or invalid input is reported with the normal exit codes. Errors and warnings are written to standard error; data and confirmations are written to standard output. Successful commands exit `0`; invalid input or an unsafe/incomplete operation exits `2`.
 
-Validation is offline and checks the schema, identifiers, duplicate IDs, and relationship references. Unsupported relationship types are rejected. Repeated relationship records are retained with a warning. The graph command builds a normalized directed multigraph; analyze reports bounded paths; report creates evidence-linked membership review findings and JSON or terminal output. The current schema cannot determine group sensitivity or effective permissions, so it does not assign severity or claim exploitability. See [docs/reporting.md](docs/reporting.md).
+Validation is offline and checks the schema, identifiers, duplicate IDs, and relationship references. Unsupported relationship types are rejected. Repeated relationship records are retained with a warning. The graph command builds a normalized directed multigraph; analyze reports bounded paths, membership/ACL/computer/delegation review findings, and any observed relationships outside implemented rule scope; report creates evidence-linked findings and terminal, JSON, HTML, Markdown, CSV, or SVG output. CLI exports pseudonymize identifiers and omit object names by default; use `--include-identifiers` only for authorized reports. PDF output uses the optional local ReportLab renderer (`python -m pip install 'lattice-ad-analysis[reports]'`). Renderers consume the same structured analysis result and do not access original collection files. The current schema cannot determine group sensitivity or effective permissions, so it does not assign severity or claim exploitability. See [docs/reporting.md](docs/reporting.md).
+
+## Private workspace and SharpHound import
+
+Lattice can create a user-owned workspace under `$XDG_DATA_HOME/lattice/workspaces/default` (or `~/.local/share/lattice/workspaces/default`) and private application directories under the XDG config, data, cache, and state roots. Set `LATTICE_WORKSPACE` to select a workspace name. Current ingestion accepts SharpHound collection format versions 5 and 6 category JSON files (`*_users.json`, `*_groups.json`, `*_computers.json`, or `*_domains.json`) or ZIP archives containing one file for each category. The importer stores IDs, names, object types, direct group membership, typed computer `AdminTo`, `CanRDP`, `ExecuteDCOM`, `CanPSRemote`, and `HasSession` evidence, constrained and resource-based delegation observations (`AllowedToDelegate` and `AllowedToAct`), and selected typed ACL evidence (`GenericAll`, `GenericWrite`, `WriteDacl`, `WriteOwner`, `ForceChangePassword`, `AllExtendedRights`, `GetChanges`, and `GetChangesAll`); other attributes, including secret-bearing values, are discarded. GenericAll, GenericWrite, WriteDacl, WriteOwner, and AllExtendedRights targeting supported objects and ForceChangePassword targeting modeled user or computer objects produce evidence-backed access-review findings. A qualified replication-rights review finding requires both `GetChanges` and `GetChangesAll` records for the same principal and modeled domain. Computer access, session, and delegation evidence produce versioned review leads; none of these findings asserts effective access or a validated attack path. A `true` unconstrained-delegation property on a user or computer produces a qualified review finding. Import records a SHA-256 source identity and per-category manifest in `collection.json`; raw source records are not persisted because they can contain secrets. Use `lattice inspect` to see imported categories, missing coverage, source identity, and snapshot limitations. ADCS, Group Policy, trusts, token construction, and effective ACL analysis remain unsupported; observed records outside implemented rule scope are reported explicitly rather than silently ignored.
+
+```bash
+lattice init
+lattice import ./collection.zip
+lattice dataset list
+lattice snapshot list
+lattice investigation create --title "Exposure review" --dataset collection
+lattice investigation status INV-... --status active --note "Triage started"
+lattice report collection --source S-1-... --target S-1-... --format json --record-run
+lattice run list
+lattice inspect
+lattice status
+lattice doctor
+```
+
+Registered datasets keep stable identities; importing again with `--dataset NAME` adds a snapshot instead of replacing evidence. Investigations track explicit `open`, `active`, and `closed` transitions, analyst notes, attached datasets/snapshots, and linked analysis runs. Analyst finding annotations remain separate from evidence. `--record-run` stores the report or investigation result, analysis configuration, rule versions, and reproducibility status under the private workspace. `lattice doctor` checks permissions, fingerprints, malformed records, orphan directories, and registry/index consistency. Lifecycle state is bounded JSON with owner-only atomic writes; SQLite and multi-user synchronization are not used. See [docs/lifecycle.md](docs/lifecycle.md).
 
 `compare` compares two previously supplied snapshots and qualifies absent records unless source/scope identity and completeness metadata support stronger conclusions. `investigate` groups returned-path findings and generates a bounded hypothetical review of selected membership records. Neither operation validates live directory state or exploitability. See [docs/snapshot-comparison.md](docs/snapshot-comparison.md) and [docs/investigation.md](docs/investigation.md).
 

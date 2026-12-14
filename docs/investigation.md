@@ -1,6 +1,6 @@
 # Investigation and remediation review (M11)
 
-`lattice investigate INPUT --source ID --target ID [--target ID ...]` runs the existing bounded analysis and emits `investigation_schema_version: "1.0"`. The document embeds the unchanged report schema 1.1, then adds deterministic investigation cases, review-queue ordering, and bounded hypothetical relationship-removal estimates.
+`lattice investigate INPUT --source ID --target ID [--target ID ...]` runs the existing bounded analysis and emits `investigation_schema_version: "1.0"`. The document embeds report schema 1.4, then adds deterministic investigation cases, review-queue ordering, and bounded hypothetical relationship-removal estimates.
 
 ## CLI output contract
 

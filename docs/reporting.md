@@ -1,10 +1,10 @@
-# Findings and reporting — report schema 1.1
+# Findings and reporting — report schema 1.4
 
-Lattice findings are review leads derived from explicit input records and bounded path analysis. They do not assert compromise, effective access, privilege escalation, or exploitability.
+Lattice findings are review leads derived from explicit input records and bounded path analysis. They do not assert compromise, effective access, privilege escalation, or exploitability. Observed relationships that no implemented rule can evaluate are listed in the report's `warnings` and in `analyze`/`findings` output, so an absent finding is never presented as an exhaustive clean result.
 
 ## Current category
 
-The only category is `membership_path_review`. It corresponds to the version 1.0 `member_of` relationship and asks a defender to verify a represented membership chain and its actual entitlements. The input schema has no privileged-target designation, group sensitivity, effective permissions, or authorization context. For that reason, the tool does not produce privilege-risk categories.
+The `membership_path_review` category asks a defender to verify a represented membership chain and its actual entitlements. The `privileged_group_membership` category is produced when an observed direct or nested `member_of` path reaches a group with a domain SID ending in RID 512, 518, or 519. It cites every relationship in that path and the versioned `LATTICE-AD-MEMBERSHIP-PRIV-001` rule. The `acl_permission_review` category currently covers imported GenericAll, GenericWrite, WriteDacl, WriteOwner, and AllExtendedRights ACEs on supported objects, ForceChangePassword ACEs targeting modeled user or computer accounts, and a paired replication-rights finding when GetChanges and GetChangesAll have the same principal and domain target. The `computer_relationship_review` category reports imported AdminTo, CanRDP, ExecuteDCOM, CanPSRemote, HasSession, AllowedToDelegate, and AllowedToAct observations with type-specific versioned review rules. The `delegation_review` category reports explicit `unconstrained_delegation: true` object properties; its object evidence preserves that flag without manufacturing a relationship path. Delegation findings are qualified review leads and do not establish configured service scope, current descriptor effectiveness, account use, or ticket exposure. Each finding preserves the available supporting evidence without asserting effective access or a validated attack path. Primary-group membership, other ACL transitions, and effective computer access are not implemented.
 
 Zero-edge source-equals-target paths do not create findings because they contain no relationship evidence.
 
@@ -20,7 +20,7 @@ The ID is `LAT-` plus the first 16 hexadecimal characters of SHA-256 over canoni
 
 Alternative paths are grouped only when category, source, target, analysis mode, and distinct relationship-type set match. Every unique ordered relationship-ID sequence remains attached as supporting evidence. Different source/target pairs, modes, or relationship-type sets remain separate findings. This conservative key avoids treating different relationship types as equivalent.
 
-The current rule assigns:
+Membership path review assigns:
 
 - **Severity: `unassessed`** because target sensitivity and effective permissions are absent.
 - **Confidence: `limited`** because the supplied records support the modeled connection, but freshness, completeness, and live applicability are unverified.
@@ -28,13 +28,15 @@ The current rule assigns:
 
 These labels describe different things. Lattice does not use numeric scores, rank by path length, or claim urgency based on short paths. The semantics-aware mode does not increase confidence: `member_of` is still structural membership evidence only.
 
+The privileged-group rule also keeps severity unassessed, confidence limited, and priority context-required until current group membership, account state, and token applicability are checked.
+
 ## Recommendations
 
 For a membership path, the recommendation is to verify the represented chain and target entitlements, then remove a membership only if an authorized review confirms it is unnecessary. It asks the defender to inspect current membership, evidence provenance, effective group access, ownership, and dependent services; verify changes against the authoritative directory and a fresh export; and account for possible service or application interruption. Lattice does not execute changes or claim they are safe.
 
 ## JSON report and compatibility
 
-Reports use `report_schema_version: "1.1"`. Version 1.1 adds explicit analysis `returned_paths` and `known_omitted_candidates`; consumers that validate the strict 1.0 shape must account for the version change. Reports contain no timestamps and are deterministic for identical validated input and analysis options. The input fingerprint is SHA-256 over canonical JSON with object and relationship records sorted by ID; the source file path is not included.
+Reports use `report_schema_version: "1.4"`. Version 1.2 added `rule_id` and `rule_version` to every finding, including the context-only membership path review, and added ACL permission review findings. Version 1.3 added the `computer_relationship_review` category. Version 1.4 adds `delegation_review` findings and the explicit unconstrained-delegation object evidence field. Consumers that validate the strict 1.0 through 1.3 shapes must account for this version change. Reports contain no timestamps and are deterministic for identical validated input and analysis options. The input fingerprint is SHA-256 over canonical JSON with object and relationship records sorted by ID; the source file path is not included.
 
 The report includes tool version, fingerprint, selected IDs, analysis mode and limits, completion/truncation state, examined relationship count, excluded relationships, returned paths, known omitted candidates, findings, warnings, limitations, and summary counts by category and severity. `analysis.returned_paths` contains only paths included in the result. `analysis.known_omitted_candidates` contains only a specific additional path assembled by traversal and not returned because `max_paths` was reached. Evidence in this list is not returned-path evidence and does not generate findings. A search stopped by `max_expansions` can be incomplete without identifying a candidate; its known-omitted-candidate list is empty while truncation and stop reason remain explicit. Input validator warnings can be passed to the report builder.
 
@@ -44,10 +46,12 @@ The CLI command is:
 lattice report INPUT --source ID --target ID [--target ID ...]
   [--mode structural|semantics-aware]
   [--max-path-length N] [--max-paths N] [--max-expansions N]
-  [--format terminal|json] [--output PATH] [--force]
+  [--format terminal|json|html|md|csv|pdf|svg|all] [--output PATH] [--force]
 ```
 
-Without `--output`, the chosen report format is written to standard output. With `--output`, content is written to an owner-only (`0600`) file inside a private staging directory created with mode `0700` in the destination directory. On Linux and other POSIX systems with the required primitives, the parent and staging directories are opened and creation, linking, and replacement are performed relative to those directory descriptors. The staging directory is opened without following symlinks and is verified from its descriptor to be owned by the effective UID with no group or other permission bits. The report is flushed and synced before publication.
+HTML is the default format. CLI reports pseudonymize identifiers consistently within each report set and omit object names by default; `--include-identifiers` is an explicit opt-in for exports that are authorized to contain them. The pseudonymization mapping is not included in the output. HTML, Markdown, CSV, JSON, and SVG render from the same structured analysis result. HTML is self-contained and escapes untrusted text; CSV protects formula-leading cells; SVG renders evidence paths with XML-escaped content and no scripts. The standalone `serialize_json_report` API serializes the structured report as supplied. PDF uses the optional local ReportLab package, installed with `python -m pip install 'lattice-ad-analysis[reports]'`. A comma-separated format list or `all` writes a set of files into a private mode-0700 directory; PDF rendering fails clearly if its optional dependency is not installed.
+
+For a single text format, omitting `--output` writes to standard output. Binary PDF and all multi-format outputs require file or directory output. Multi-format output without an explicit `--output` uses the initialized workspace's `reports/` directory; a supplied multi-format output directory must be owner-owned and mode `0700`. Each report file is atomically published with mode `0600` inside a private staging directory created with mode `0700`. On Linux and other POSIX systems with the required primitives, the parent and staging directories are opened and creation, linking, and replacement are performed relative to those directory descriptors. The staging directory is opened without following symlinks and is verified from its descriptor to be owned by the effective UID with no group or other permission bits. The report is flushed and synced before publication.
 
 Publication differs by intent:
 
@@ -102,7 +106,7 @@ A complete report with no paths/findings has this form (metadata values are illu
 
 ```json
 {
-  "report_schema_version": "1.1",
+  "report_schema_version": "1.4",
   "tool_name": "Lattice",
   "tool_version": "0.1.0",
   "input_fingerprint_algorithm": "sha256",

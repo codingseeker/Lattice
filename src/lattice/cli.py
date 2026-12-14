@@ -1,46 +1,1000 @@
 """Command-line entry point for Lattice."""
 
+import contextlib
+import json
+import os
+import re
+import stat
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+
 import typer
 
 from lattice import __version__
 from lattice.analysis import AnalysisError, AnalysisMode, analyze_paths
-from lattice.findings import FindingGenerationError, build_report
+from lattice.casework import CaseworkError, annotate_finding, read_casework
+from lattice.findings import (
+    AnalysisReport,
+    Finding,
+    FindingGenerationError,
+    build_report,
+    generate_acl_permission_findings,
+    generate_computer_relationship_findings,
+    generate_privileged_findings,
+    generate_unconstrained_delegation_findings,
+)
 from lattice.graph import GraphBuildError, build_graph
+from lattice.input import ValidationResult, parse_file
 from lattice.input import _escape_diagnostic_text as _escape_terminal_text
-from lattice.input import parse_file
 from lattice.interop import ExportError, serialize_opengraph_export
 from lattice.investigation import (
     InvestigationError,
     build_investigation_report,
     serialize_investigation,
 )
+from lattice.lifecycle import (
+    INVESTIGATION_STATUSES,
+    LifecycleError,
+    add_run_to_investigation,
+    attach_to_investigation,
+    create_investigation,
+    dataset_reference,
+    discard_snapshot,
+    get_dataset,
+    get_snapshot,
+    list_datasets,
+    list_investigations,
+    list_runs,
+    list_snapshots,
+    read_investigation,
+    read_registry,
+    read_run,
+    record_analysis_run,
+    register_snapshot,
+    resolve_dataset,
+    set_investigation_status,
+)
 from lattice.reporting import (
+    PDFReportError,
     ReportSizeError,
     ReportWriteError,
+    pseudonymize_report,
+    render_csv_report,
+    render_html_report,
+    render_markdown_report,
+    render_pdf_report,
+    render_svg_report,
     render_terminal_report,
     serialize_json_report,
     write_report_content,
 )
+from lattice.rules import (
+    RuleEvaluationError,
+    UnmodeledObservation,
+    evaluate_all_extended_rights_permissions,
+    evaluate_computer_relationships,
+    evaluate_dcsync_permissions,
+    evaluate_force_change_password_permissions,
+    evaluate_generic_all_permissions,
+    evaluate_generic_write_permissions,
+    evaluate_membership_transitions,
+    evaluate_unmodeled_observations,
+    evaluate_write_dacl_permissions,
+    evaluate_write_owner_permissions,
+    get_rule,
+    list_rules,
+)
+from lattice.sharphound import SharpHoundError, import_collection
 from lattice.temporal import SnapshotComparisonError, compare_snapshots, serialize_comparison
+from lattice.workspace import (
+    WorkspaceError,
+    atomic_write,
+    check_workspace,
+    dataset_file,
+    initialize,
+    read_metadata,
+    workspace_path,
+    workspace_status,
+)
 
 app = typer.Typer(
     name="lattice",
     help="Offline analysis of modeled Active Directory relationships.",
     invoke_without_command=True,
 )
+rules_app = typer.Typer(name="rules", help="List implemented, versioned analysis rules.")
+app.add_typer(rules_app, name="rules")
+dataset_app = typer.Typer(name="dataset", help="Inspect registered datasets and snapshots.")
+app.add_typer(dataset_app, name="dataset")
+snapshot_app = typer.Typer(name="snapshot", help="Inspect stored evidence snapshots.")
+app.add_typer(snapshot_app, name="snapshot")
+investigation_app = typer.Typer(
+    name="investigation", help="Create and track persistent investigations."
+)
+app.add_typer(investigation_app, name="investigation")
+run_app = typer.Typer(name="run", help="Inspect recorded analysis-run provenance.")
+app.add_typer(run_app, name="run")
+
+
+def _emit_json(value: object) -> None:
+    """Write deterministic, ASCII-safe machine-readable JSON to standard output."""
+    typer.echo(json.dumps(value, ensure_ascii=True, sort_keys=True, indent=2))
+
+
+def _lifecycle_error(exc: BaseException) -> None:
+    typer.echo(f"ERROR: {_escape_terminal_text(str(exc))}", err=True)
+    raise typer.Exit(code=2) from exc
+
+
+@rules_app.command("list")
+def rules_list() -> None:
+    """List the versioned rules currently implemented by Lattice."""
+    for rule in list_rules():
+        typer.echo(f"{rule.rule_id} v{rule.version} — {rule.title}")
+
+
+@rules_app.command("show")
+def rules_show(rule_id: str) -> None:
+    """Show evidence, prerequisites, and limitations for one rule."""
+    rule = get_rule(rule_id)
+    if rule is None:
+        typer.echo("ERROR: unknown rule ID; use lattice rules list", err=True)
+        raise typer.Exit(code=2)
+    typer.echo(f"{rule.rule_id} v{rule.version}: {rule.title}")
+    typer.echo(f"Relationship: {rule.direction} via {rule.relationship_type}")
+    typer.echo(f"Object types: {', '.join(rule.source_types)} -> {rule.target_type}")
+    if rule.target_rids:
+        typer.echo(f"Recognized domain SID RIDs: {', '.join(map(str, rule.target_rids))}")
+    typer.echo("Required evidence:")
+    for item in rule.required_evidence:
+        typer.echo(f"  - {item}")
+    typer.echo(f"Security implication: {rule.security_implication}")
+    typer.echo("Prerequisites:")
+    for item in rule.prerequisites:
+        typer.echo(f"  - {item}")
+    typer.echo("Limitations:")
+    for item in rule.limitations:
+        typer.echo(f"  - {item}")
+    typer.echo(f"Reference: {rule.reference}")
+
+
+def _parse_cli_input(input_file: str) -> ValidationResult:
+    """Parse a direct input path or a registered workspace dataset name."""
+    if input_file == "-" or Path(input_file).exists():
+        return parse_file(input_file)
+    try:
+        root = workspace_path()
+        reference = resolve_dataset(root, input_file)
+        return parse_file(str(dataset_file(reference.directory)))
+    except (WorkspaceError, LifecycleError):
+        pass
+    try:
+        return parse_file(str(dataset_file(input_file)))
+    except WorkspaceError:
+        return parse_file(input_file)
+
+
+def _emit_validation_diagnostics(result: ValidationResult, *, label: str | None = None) -> None:
+    """Write every validation diagnostic to stderr with one stable stream policy."""
+    prefix = f"{label}:" if label else ""
+    for diagnostic in result.errors:
+        typer.echo(
+            f"ERROR [{prefix}{diagnostic.code}] {diagnostic.location}: {diagnostic.message}",
+            err=True,
+        )
+    for diagnostic in result.warnings:
+        typer.echo(
+            f"WARNING [{prefix}{diagnostic.code}] {diagnostic.location}: {diagnostic.message}",
+            err=True,
+        )
+
+
+def _record_run(
+    input_file: str,
+    *,
+    kind: str,
+    document: dict[str, object],
+    report_schema_version: str,
+    input_fingerprint: str,
+    analysis_configuration: dict[str, object],
+    result_summary: dict[str, object],
+    findings: list[dict[str, object]],
+) -> str:
+    """Persist an analysis-run record and return its identifier."""
+    root = workspace_path()
+    reference = dataset_reference(root, input_file)
+    rule_versions = {
+        str(item["rule_id"]): str(item["rule_version"])
+        for item in findings
+        if isinstance(item.get("rule_id"), str) and isinstance(item.get("rule_version"), str)
+    }
+    record = record_analysis_run(
+        root,
+        kind=kind,
+        document=document,
+        report_schema_version=report_schema_version,
+        input_fingerprint=input_fingerprint,
+        dataset=reference,
+        analysis_configuration=analysis_configuration,
+        result_summary=result_summary,
+        rule_versions=rule_versions,
+    )
+    return str(record["run_id"])
+
+
+@app.command()
+def init(name: str = typer.Option("default", "--name")) -> None:
+    """Create a private local workspace."""
+    try:
+        path = initialize(name)
+    except WorkspaceError as exc:
+        typer.echo(f"ERROR: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(_escape_terminal_text(f"Initialized private workspace at {path}"))
+
+
+@app.command()
+def status() -> None:
+    """Show current workspace and imported dataset names."""
+    try:
+        info = workspace_status(workspace_path())
+    except WorkspaceError as exc:
+        typer.echo(f"ERROR: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(f"Workspace: {info['path']}")
+    typer.echo(f"Initialized: {'yes' if info['initialized'] else 'no'}")
+    datasets = info["datasets"]
+    typer.echo(f"Datasets: {len(datasets)}")
+    for dataset in datasets:
+        typer.echo(f"  {dataset}")
+    if not info["initialized"]:
+        typer.echo("Next: lattice init")
+
+
+@app.command()
+def doctor() -> None:
+    """Check local workspace permissions and metadata."""
+    try:
+        issues = check_workspace(workspace_path())
+    except WorkspaceError as exc:
+        typer.echo(f"ERROR: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    if issues:
+        for issue in issues:
+            typer.echo(f"ISSUE: {_escape_terminal_text(issue)}")
+        raise typer.Exit(code=2)
+    typer.echo("Workspace checks passed.")
+
+
+@app.command("import")
+def import_data(
+    collection: str,
+    dataset: str | None = typer.Option(
+        None,
+        "--dataset",
+        help="Attach this import as a new snapshot of an existing logical dataset.",
+    ),
+) -> None:
+    """Import a supported SharpHound category JSON file or ZIP collection."""
+    try:
+        root = workspace_path()
+        if not root.exists():
+            raise WorkspaceError("workspace is not initialized; run lattice init")
+        info = read_metadata(root)
+        # Materialize the registry from the pre-import index so the new
+        # directory is not mistaken for an independently derived dataset.
+        read_registry(root)
+        imported = import_collection(collection)
+        source_name = Path(collection).stem
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", source_name).strip("-._")[:48] or "collection"
+        used = set(info.get("datasets", []))
+        dataset_name = safe_name
+        suffix = 2
+        while dataset_name in used:
+            dataset_name = f"{safe_name}-{suffix}"
+            suffix += 1
+        logical_name = dataset if dataset is not None else dataset_name
+        destination = root / "datasets" / dataset_name
+        destination.mkdir(mode=0o700)
+        try:
+            atomic_write(destination / "dataset.json", imported.dataset.model_dump(mode="json"))
+            atomic_write(destination / "collection.json", imported.metadata)
+            register_snapshot(
+                root,
+                dataset_name=logical_name,
+                directory=dataset_name,
+                collection=imported.metadata,
+                dataset=imported.dataset,
+            )
+            info["datasets"] = [*sorted(used), dataset_name]
+            atomic_write(root / "workspace.json", info)
+        except BaseException:
+            for filename in ("dataset.json", "collection.json"):
+                (destination / filename).unlink(missing_ok=True)
+            try:
+                destination.rmdir()
+            except OSError:
+                pass
+            with contextlib.suppress(WorkspaceError, LifecycleError, OSError):
+                discard_snapshot(root, dataset_name)
+            raise
+    except (SharpHoundError, WorkspaceError, LifecycleError, OSError) as exc:
+        typer.echo(f"ERROR: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(
+        f"Imported {len(imported.dataset.objects)} objects and "
+        f"{len(imported.dataset.relationships)} relationships as {dataset_name}."
+    )
+    typer.echo(f"Next: lattice inspect {dataset_name}")
+
+
+@app.command()
+def inspect(dataset: str | None = None) -> None:
+    """Inspect imported collection counts and category coverage."""
+    try:
+        root = workspace_path()
+        info = read_metadata(root)
+        datasets = info.get("datasets", [])
+        selected = dataset or (datasets[-1] if datasets else None)
+        if not isinstance(selected, str) or selected not in datasets:
+            raise WorkspaceError("no such imported dataset; run lattice status")
+        directory = root / "datasets" / selected
+        if directory.is_symlink() or not directory.is_dir():
+            raise WorkspaceError("dataset path must be a real directory")
+        for filename in ("dataset.json", "collection.json"):
+            candidate = directory / filename
+            if candidate.is_symlink() or not candidate.is_file():
+                raise WorkspaceError("dataset files must be regular files, not symbolic links")
+            if stat.S_IMODE(candidate.stat().st_mode) != 0o600:
+                raise WorkspaceError("dataset file permissions must be 0600")
+        dataset_value = json.loads((directory / "dataset.json").read_text(encoding="utf-8"))
+        collection = json.loads((directory / "collection.json").read_text(encoding="utf-8"))
+        if not isinstance(dataset_value, dict) or not isinstance(collection, dict):
+            raise WorkspaceError("stored dataset metadata is invalid")
+        if not isinstance(dataset_value.get("objects"), list) or not isinstance(
+            dataset_value.get("relationships"), list
+        ):
+            raise WorkspaceError("stored dataset records are invalid")
+    except (WorkspaceError, OSError, json.JSONDecodeError) as exc:
+        typer.echo(f"ERROR: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    def metadata_text(key: str, default: str = "not provided") -> str:
+        value = collection.get(key)
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            return default
+        return _escape_terminal_text(str(value))
+
+    def metadata_count(key: str) -> str:
+        value = collection.get(key)
+        return str(value) if isinstance(value, int) and not isinstance(value, bool) else "unknown"
+
+    categories_value = collection.get("categories")
+    categories = (
+        {item for item in categories_value.split(",") if item}
+        if isinstance(categories_value, str)
+        else set()
+    )
+    available = ", ".join(sorted(categories)) or "none"
+    missing = ", ".join(sorted({"users", "groups", "computers", "domains"} - categories)) or "none"
+    typer.echo(f"Dataset: {selected}")
+    typer.echo(f"Format: {metadata_text('source_format')} v{metadata_text('source_version')}")
+    collection_time = collection.get("collected") or "not provided"
+    typer.echo(f"Collection time: {_escape_terminal_text(str(collection_time))}")
+    typer.echo(f"Objects: {len(dataset_value['objects'])}")
+    typer.echo(f"Relationships: {len(dataset_value['relationships'])}")
+    typer.echo(f"Available categories: {available}")
+    typer.echo(f"Missing categories: {missing}")
+    if "snapshot_identity_note" in collection or "lattice_snapshot_complete" in collection:
+        typer.echo(f"Snapshot identity: {metadata_text('snapshot_identity_note', 'not provided')}")
+        complete = collection.get("lattice_snapshot_complete")
+        if isinstance(complete, bool):
+            typer.echo(f"Snapshot declared complete: {'yes' if complete else 'no'}")
+    if "source_sha256" in collection:
+        typer.echo(f"Source SHA-256: {metadata_text('source_sha256', 'unknown')}")
+    if "source_manifest" in collection:
+        typer.echo(f"Source manifest: {metadata_text('source_manifest', 'unknown')}")
+    if "source_entries_skipped" in collection:
+        typer.echo(f"Unsupported ZIP entries skipped: {metadata_count('source_entries_skipped')}")
+    coverage_value = collection.get("computer_relationship_coverage")
+    try:
+        computer_coverage = json.loads(coverage_value) if isinstance(coverage_value, str) else {}
+    except json.JSONDecodeError:
+        computer_coverage = {}
+    if isinstance(computer_coverage, dict) and computer_coverage:
+        typer.echo("Computer relationship collection coverage:")
+        for field, counts in sorted(computer_coverage.items()):
+            if not isinstance(counts, dict):
+                continue
+            computer_count = counts.get("computer_records", 0)
+            collected_count = counts.get("collected_records", 0)
+            not_collected_count = counts.get("not_collected_records", 0)
+            unknown_count = counts.get("unknown_status_records", 0)
+            relationship_count = counts.get("reported_relationships", 0)
+            failure_count = counts.get("failure_records", 0)
+            numeric_counts = (
+                computer_count,
+                collected_count,
+                not_collected_count,
+                unknown_count,
+                relationship_count,
+                failure_count,
+            )
+            if not all(
+                isinstance(value, int) and not isinstance(value, bool) for value in numeric_counts
+            ):
+                continue
+            typer.echo(
+                f"  {_escape_terminal_text(str(field))}: {collected_count}/{computer_count} "
+                f"collected, {not_collected_count} not collected, {unknown_count} unknown, "
+                f"{relationship_count} reported relationships, {failure_count} failures"
+            )
+    invalid_records = collection.get("invalid_records")
+    unsupported_fields = collection.get("unsupported_fields")
+    typer.echo(f"Invalid records skipped: {metadata_count('invalid_records')}")
+    typer.echo(f"Unsupported source fields discarded: {metadata_count('unsupported_fields')}")
+    if (
+        isinstance(invalid_records, int)
+        and not isinstance(invalid_records, bool)
+        and invalid_records
+    ):
+        typer.echo(
+            "Data quality warning: invalid records were skipped.",
+            err=True,
+        )
+    if (
+        isinstance(unsupported_fields, int)
+        and not isinstance(unsupported_fields, bool)
+        and unsupported_fields
+    ):
+        typer.echo(
+            "Coverage warning: unmodeled source fields were discarded during normalization.",
+            err=True,
+        )
+
+
+@dataset_app.command("list")
+def dataset_list(json_output: bool = typer.Option(False, "--json")) -> None:
+    """List registered datasets with snapshot counts."""
+    try:
+        items = list_datasets(workspace_path())
+    except (WorkspaceError, LifecycleError) as exc:
+        _lifecycle_error(exc)
+    if json_output:
+        _emit_json({"datasets": items})
+        return
+    if not items:
+        typer.echo("No datasets are registered. Next: lattice import COLLECTION")
+        return
+    for item in items:
+        typer.echo(
+            _escape_terminal_text(
+                f"{item['dataset_id']}  {item['name']}  "
+                f"snapshots={item['snapshot_count']}  latest={item['latest_snapshot_id']}"
+            )
+        )
+
+
+@dataset_app.command("show")
+def dataset_show(
+    identifier: str,
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Show one dataset and its snapshot history."""
+    try:
+        record = get_dataset(workspace_path(), identifier)
+        resolved = resolve_dataset(workspace_path(), identifier)
+    except (WorkspaceError, LifecycleError) as exc:
+        _lifecycle_error(exc)
+    if json_output:
+        _emit_json({**record, "resolved_snapshot_id": resolved.snapshot_id})
+        return
+    typer.echo(f"Dataset: {_escape_terminal_text(str(record['name']))}")
+    typer.echo(f"ID: {record['dataset_id']}")
+    typer.echo(f"Created: {record['created_at']}")
+    typer.echo(f"Snapshots: {len(record['snapshots'])}")
+    for snapshot in record["snapshots"]:
+        marker = " (resolved)" if snapshot["snapshot_id"] == resolved.snapshot_id else ""
+        typer.echo(
+            _escape_terminal_text(
+                f"  {snapshot['snapshot_id']} directory={snapshot['directory']} "
+                f"objects={snapshot['object_count']} "
+                f"relationships={snapshot['relationship_count']}{marker}"
+            )
+        )
+        if snapshot["acquired_at"]:
+            typer.echo(_escape_terminal_text(f"    acquired: {snapshot['acquired_at']}"))
+        typer.echo(f"    input fingerprint: {snapshot['input_fingerprint']}")
+        for limitation in snapshot["limitations"]:
+            typer.echo(_escape_terminal_text(f"    limitation: {limitation}"))
+
+
+@snapshot_app.command("list")
+def snapshot_list(
+    dataset: str | None = typer.Option(None, "--dataset"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """List stored snapshots, optionally for one dataset."""
+    try:
+        items = list_snapshots(workspace_path(), dataset=dataset)
+    except (WorkspaceError, LifecycleError) as exc:
+        _lifecycle_error(exc)
+    if json_output:
+        _emit_json({"snapshots": items})
+        return
+    if not items:
+        typer.echo("No snapshots are registered.")
+        return
+    for item in items:
+        typer.echo(
+            _escape_terminal_text(
+                f"{item['snapshot_id']}  dataset={item['dataset_name']}  "
+                f"directory={item['directory']}  objects={item['object_count']}  "
+                f"relationships={item['relationship_count']}"
+            )
+        )
+
+
+@snapshot_app.command("show")
+def snapshot_show(
+    identifier: str,
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Show one snapshot's immutable source and integrity metadata."""
+    try:
+        record = get_snapshot(workspace_path(), identifier)
+    except (WorkspaceError, LifecycleError) as exc:
+        _lifecycle_error(exc)
+    if json_output:
+        _emit_json(record)
+        return
+    typer.echo(f"Snapshot: {record['snapshot_id']}")
+    typer.echo(f"Dataset: {_escape_terminal_text(str(record['dataset_name']))}")
+    typer.echo(f"Directory: {record['directory']}")
+    typer.echo(f"Created: {record['created_at']}")
+    typer.echo(f"Acquired: {record['acquired_at'] or 'not provided'}")
+    typer.echo(f"Objects: {record['object_count']}")
+    typer.echo(f"Relationships: {record['relationship_count']}")
+    typer.echo(f"Input fingerprint: {record['input_fingerprint']}")
+    complete = record["complete"]
+    complete_text = "yes" if complete is True else "no" if complete is False else "unknown"
+    typer.echo(f"Declared complete: {complete_text}")
+    source = record["source"]
+    for key in ("source_file", "source_format", "source_version", "source_sha256"):
+        if isinstance(source.get(key), (str, int, float)) and not isinstance(source.get(key), bool):
+            typer.echo(_escape_terminal_text(f"{key}: {source[key]}"))
+    for limitation in record["limitations"]:
+        typer.echo(_escape_terminal_text(f"Limitation: {limitation}"))
+
+
+@investigation_app.command("create")
+def investigation_create(
+    title: str = typer.Option(..., "--title"),
+    dataset: str | None = typer.Option(None, "--dataset"),
+    snapshot: str | None = typer.Option(None, "--snapshot"),
+    by: str | None = typer.Option(None, "--by"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Create a persistent investigation, optionally attaching evidence."""
+    try:
+        record = create_investigation(
+            workspace_path(),
+            title=title,
+            dataset=dataset,
+            snapshot=snapshot,
+            created_by=by,
+        )
+    except (WorkspaceError, LifecycleError) as exc:
+        _lifecycle_error(exc)
+    if json_output:
+        _emit_json(record)
+        return
+    typer.echo(f"Created investigation {record['investigation_id']} ({record['status']}).")
+    typer.echo(f"Next: lattice investigation show {record['investigation_id']}")
+
+
+@investigation_app.command("list")
+def investigation_list(
+    status: str | None = typer.Option(None, "--status"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """List persistent investigations."""
+    if status is not None and status not in INVESTIGATION_STATUSES:
+        typer.echo("ERROR: status must be open, active, or closed", err=True)
+        raise typer.Exit(code=2)
+    try:
+        items = list_investigations(workspace_path(), status=status)
+    except (WorkspaceError, LifecycleError) as exc:
+        _lifecycle_error(exc)
+    if json_output:
+        _emit_json({"investigations": items})
+        return
+    if not items:
+        typer.echo("No investigations are recorded.")
+        return
+    for item in items:
+        typer.echo(
+            _escape_terminal_text(
+                f"{item['investigation_id']}  [{item['status']}]  {item['title']}  "
+                f"datasets={item['dataset_count']}  runs={item['run_count']}"
+            )
+        )
+
+
+@investigation_app.command("show")
+def investigation_show(
+    investigation_id: str,
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Show one investigation's evidence associations, notes, and history."""
+    try:
+        record = read_investigation(workspace_path(), investigation_id)
+    except (WorkspaceError, LifecycleError) as exc:
+        _lifecycle_error(exc)
+    if json_output:
+        _emit_json(record)
+        return
+    typer.echo(f"Investigation: {record['investigation_id']}")
+    typer.echo(f"Title: {_escape_terminal_text(str(record['title']))}")
+    typer.echo(f"Status: {record['status']}")
+    typer.echo(f"Created: {record['created_at']}")
+    typer.echo(f"Updated: {record['updated_at']}")
+    if record["created_by"]:
+        typer.echo(f"Created by: {_escape_terminal_text(str(record['created_by']))}")
+    typer.echo(f"Datasets: {len(record['datasets'])}")
+    for reference in record["datasets"]:
+        typer.echo(_escape_terminal_text(f"  {reference['dataset_id']} {reference['name']}"))
+    typer.echo(f"Snapshots: {len(record['snapshots'])}")
+    for reference in record["snapshots"]:
+        typer.echo(
+            _escape_terminal_text(
+                f"  {reference['snapshot_id']} directory={reference['directory']}"
+            )
+        )
+    typer.echo(f"Analysis runs: {len(record['run_ids'])}")
+    for run_id in record["run_ids"]:
+        typer.echo(f"  {run_id}")
+    for note in record["notes"]:
+        suffix = f" by {note['by']}" if note.get("by") else ""
+        typer.echo(_escape_terminal_text(f"Note ({note['at']}{suffix}): {note['text']}"))
+    for event in record["history"]:
+        suffix = f" by {event['by']}" if event.get("by") else ""
+        detail = f"History: {event['at']} {event['from']} -> {event['to']}{suffix}"
+        if event.get("event"):
+            detail += f" ({event['event']})"
+        if event.get("note"):
+            detail += f": {event['note']}"
+        typer.echo(_escape_terminal_text(detail))
+
+
+@investigation_app.command("attach")
+def investigation_attach(
+    investigation_id: str,
+    dataset: str | None = typer.Option(None, "--dataset"),
+    snapshot: str | None = typer.Option(None, "--snapshot"),
+    by: str | None = typer.Option(None, "--by"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Associate an existing dataset and/or snapshot with an investigation."""
+    try:
+        record = attach_to_investigation(
+            workspace_path(),
+            investigation_id,
+            dataset=dataset,
+            snapshot=snapshot,
+            by=by,
+        )
+    except (WorkspaceError, LifecycleError) as exc:
+        _lifecycle_error(exc)
+    if json_output:
+        _emit_json(record)
+        return
+    typer.echo(
+        f"Attached evidence to {record['investigation_id']}; "
+        f"{len(record['datasets'])} dataset(s), {len(record['snapshots'])} snapshot(s)."
+    )
+
+
+@investigation_app.command("status")
+def investigation_status(
+    investigation_id: str,
+    status: str = typer.Option(..., "--status"),
+    note: str | None = typer.Option(None, "--note"),
+    by: str | None = typer.Option(None, "--by"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Apply an explicit investigation status transition and record history."""
+    try:
+        record = set_investigation_status(
+            workspace_path(),
+            investigation_id,
+            status=status,
+            note=note,
+            by=by,
+        )
+    except (WorkspaceError, LifecycleError) as exc:
+        _lifecycle_error(exc)
+    if json_output:
+        _emit_json(record)
+        return
+    typer.echo(f"{record['investigation_id']} is now {record['status']}.")
+
+
+@investigation_app.command("add-run")
+def investigation_add_run(
+    investigation_id: str,
+    run_id: str,
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Associate a recorded analysis run with an investigation."""
+    try:
+        record = add_run_to_investigation(workspace_path(), investigation_id, run_id)
+    except (WorkspaceError, LifecycleError) as exc:
+        _lifecycle_error(exc)
+    if json_output:
+        _emit_json(record)
+        return
+    typer.echo(f"{record['investigation_id']} now references {len(record['run_ids'])} run(s).")
+
+
+@run_app.command("list")
+def run_list(
+    dataset: str | None = typer.Option(None, "--dataset"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """List recorded analysis runs and their reproducibility status."""
+    try:
+        items = list_runs(workspace_path(), dataset=dataset)
+    except (WorkspaceError, LifecycleError) as exc:
+        _lifecycle_error(exc)
+    if json_output:
+        _emit_json({"runs": items})
+        return
+    if not items:
+        typer.echo("No analysis runs are recorded.")
+        return
+    for item in items:
+        typer.echo(
+            _escape_terminal_text(
+                f"{item['run_id']}  {item['kind']}  dataset={item['dataset_name'] or 'file'}  "
+                f"reproducibility={item['reproducibility']}"
+            )
+        )
+
+
+@run_app.command("show")
+def run_show(run_id: str) -> None:
+    """Show one recorded analysis run including its full result document."""
+    try:
+        record = read_run(workspace_path(), run_id)
+    except (WorkspaceError, LifecycleError) as exc:
+        _lifecycle_error(exc)
+    _emit_json(record)
+
+
+def _workspace_rule_findings(
+    dataset_name: str | None,
+) -> tuple[Path, str, list[Finding], tuple[UnmodeledObservation, ...]]:
+    root = workspace_path()
+    metadata = read_metadata(root)
+    datasets = metadata["datasets"]
+    if dataset_name is None:
+        selected = datasets[-1] if datasets else None
+        if not isinstance(selected, str) or selected not in datasets:
+            raise WorkspaceError("no imported dataset is available; run lattice import first")
+    else:
+        # Reuse lifecycle resolution so a logical dataset name or ID selects its
+        # latest registered snapshot consistently with analyze, report, and run.
+        selected = resolve_dataset(root, dataset_name).directory
+    parsed = parse_file(str(dataset_file(selected)))
+    if not parsed.valid or parsed.data is None:
+        raise WorkspaceError("stored dataset failed validation")
+    items = (
+        generate_privileged_findings(parsed.data)
+        + generate_acl_permission_findings(parsed.data)
+        + generate_computer_relationship_findings(parsed.data)
+        + generate_unconstrained_delegation_findings(parsed.data)
+    )
+    return root, selected, items, evaluate_unmodeled_observations(parsed.data)
+
+
+def _annotation_status(annotation: object) -> tuple[str, bool]:
+    if not isinstance(annotation, dict):
+        return "open", False
+    status = annotation.get("status", "open")
+    if not isinstance(status, str) or status not in {"open", "accepted-risk", "false-positive"}:
+        return "open", False
+    expires = annotation.get("expires")
+    if status == "false-positive" and isinstance(expires, str):
+        try:
+            expiration = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+        except ValueError:
+            return "open", True
+        if expiration <= datetime.now(UTC):
+            return "open", True
+    return str(status), False
+
+
+@app.command("findings")
+def findings(
+    dataset: str | None = None,
+    severity: str | None = typer.Option(None, "--severity"),
+    confidence: str | None = typer.Option(None, "--confidence"),
+    object_id: str | None = typer.Option(None, "--object"),
+    rule_id: str | None = typer.Option(None, "--rule"),
+    finding_status: str | None = typer.Option(None, "--status"),
+) -> None:
+    """List supported rule findings from a workspace dataset with analyst status."""
+    try:
+        root, selected, items, unmodeled = _workspace_rule_findings(dataset)
+        annotations = read_casework(root)["annotations"]
+    except (WorkspaceError, LifecycleError, CaseworkError, FindingGenerationError) as exc:
+        typer.echo(f"ERROR: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    if severity not in {None, "unassessed"}:
+        typer.echo("ERROR: supported rule findings currently use severity 'unassessed'", err=True)
+        raise typer.Exit(code=2)
+    if confidence not in {None, "limited"}:
+        typer.echo("ERROR: supported rule findings currently use confidence 'limited'", err=True)
+        raise typer.Exit(code=2)
+    if finding_status not in {None, "open", "accepted-risk", "false-positive"}:
+        typer.echo("ERROR: status must be open, accepted-risk, or false-positive", err=True)
+        raise typer.Exit(code=2)
+    typer.echo(f"Findings for {selected} ({len(items)} total; annotations never hide evidence):")
+    matches = 0
+    for finding in items:
+        annotation = annotations.get(finding.finding_id, {})
+        current_status, expired = _annotation_status(annotation)
+        if object_id is not None and object_id not in {finding.source_id, finding.target_id}:
+            continue
+        if rule_id is not None and finding.rule_id != rule_id:
+            continue
+        if finding_status is not None and current_status != finding_status:
+            continue
+        matches += 1
+        suffix = " (suppression expired)" if expired else ""
+        typer.echo(
+            _escape_terminal_text(
+                f"[{finding.severity.value.upper()}] [{current_status}{suffix}] "
+                f"{finding.title} — {finding.finding_id}"
+            )
+        )
+        typer.echo(
+            _escape_terminal_text(
+                f"  Rule: {finding.rule_id} v{finding.rule_version}; object: "
+                f"{finding.source_id} -> {finding.target_id}"
+            )
+        )
+    if not matches:
+        typer.echo("No findings match the selected filters.")
+    if unmodeled:
+        typer.echo(
+            f"Observed relationships outside implemented rule scope: {len(unmodeled)} "
+            "(retained, but no finding is generated)"
+        )
+        for observation in unmodeled:
+            typer.echo(
+                _escape_terminal_text(
+                    f"  {observation.relationship_id}: {observation.source_id} "
+                    f"-{observation.relationship_type}-> {observation.target_id}; "
+                    f"{observation.reason}"
+                )
+            )
+    typer.echo("Next: lattice show FINDING-ID")
+
+
+@app.command("show")
+def show(
+    finding_id: str,
+    dataset: str | None = typer.Option(None, "--dataset"),
+) -> None:
+    """Show one evidence-linked finding and its analyst annotations."""
+    try:
+        root, selected, items, _ = _workspace_rule_findings(dataset)
+        state = read_casework(root)
+    except (WorkspaceError, LifecycleError, CaseworkError, FindingGenerationError) as exc:
+        typer.echo(f"ERROR: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    finding = next((item for item in items if item.finding_id == finding_id), None)
+    if finding is None:
+        typer.echo(
+            "ERROR: finding ID was not found in the current supported rule results", err=True
+        )
+        raise typer.Exit(code=2)
+    annotation = state["annotations"].get(finding_id, {})
+    current_status, expired = _annotation_status(annotation)
+    typer.echo(f"Finding: {finding.finding_id}")
+    typer.echo(f"Dataset: {selected}")
+    typer.echo(f"Title: {_escape_terminal_text(finding.title)}")
+    typer.echo(f"Severity: {finding.severity.value}; confidence: {finding.confidence.value}")
+    typer.echo(f"Status: {current_status}{' (suppression expired)' if expired else ''}")
+    typer.echo(
+        "Object: "
+        f"{_escape_terminal_text(finding.source_id)} -> "
+        f"{_escape_terminal_text(finding.target_id)}"
+    )
+    typer.echo(f"Explanation: {_escape_terminal_text(finding.explanation)}")
+    typer.echo("Evidence:")
+    if finding.supporting_paths:
+        for path_index, path in enumerate(finding.supporting_paths, start=1):
+            if len(finding.supporting_paths) > 1:
+                typer.echo(f"  Path {path_index}:")
+            for edge in path.relationships:
+                typer.echo(
+                    f"  {_escape_terminal_text(edge.relationship_id)}: "
+                    f"{_escape_terminal_text(edge.source_id)} -{edge.relationship_type}-> "
+                    f"{_escape_terminal_text(edge.target_id)}"
+                )
+    else:
+        for observed in finding.observed_objects:
+            typer.echo(
+                f"  observed {_escape_terminal_text(observed.object_type)} "
+                f"{_escape_terminal_text(observed.object_id)}"
+            )
+        typer.echo(
+            "  property evidence: "
+            + _escape_terminal_text(", ".join(finding.relationship_type_signature))
+            + " (imported object property; no relationship edge exists)"
+        )
+    typer.echo("Unverified conditions:")
+    for item in finding.unverified_conditions:
+        typer.echo(f"  - {_escape_terminal_text(item)}")
+    if isinstance(annotation, dict):
+        justification = annotation.get("justification")
+        if isinstance(justification, str):
+            typer.echo(f"Justification: {_escape_terminal_text(justification)}")
+        for note in annotation.get("notes", []):
+            if isinstance(note, str):
+                typer.echo(f"Note: {_escape_terminal_text(note)}")
+        for event in annotation.get("history", []):
+            if isinstance(event, dict):
+                detail = (
+                    f"History: {event.get('at', 'unknown time')} "
+                    f"status={event.get('status', 'unknown')} "
+                    f"note_added={event.get('note_added', False)}"
+                )
+                if isinstance(event.get("by"), str):
+                    detail += f" by={event['by']}"
+                typer.echo(_escape_terminal_text(detail))
+    typer.echo("Evidence remains in reports regardless of analyst status.")
+
+
+@app.command("annotate")
+def annotate(
+    finding_id: str,
+    dataset: str | None = typer.Option(None, "--dataset"),
+    status: str | None = typer.Option(None, "--status"),
+    note: str | None = typer.Option(None, "--note"),
+    justification: str | None = typer.Option(None, "--justification"),
+    expires: str | None = typer.Option(None, "--expires"),
+    by: str | None = typer.Option(None, "--by", help="Optional analyst identity."),
+) -> None:
+    """Record a private note or status for a current rule finding."""
+    try:
+        root, _, items, _ = _workspace_rule_findings(dataset)
+        if finding_id not in {item.finding_id for item in items}:
+            raise WorkspaceError("finding ID is not present in current workspace rule results")
+        result = annotate_finding(
+            root,
+            finding_id,
+            status=status,
+            note=note,
+            justification=justification,
+            expires=expires,
+            by=by,
+        )
+    except (WorkspaceError, LifecycleError, CaseworkError, FindingGenerationError) as exc:
+        typer.echo(f"ERROR: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(f"Updated {finding_id}: {result['status']}. Evidence and reports remain unchanged.")
 
 
 @app.command()
 def validate(input_file: str) -> None:
     """Validate a local JSON dataset, or standard input when PATH is ``-``."""
-    result = parse_file(input_file)
-    for diagnostic in result.errors:
-        typer.echo(
-            f"ERROR [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}",
-            err=True,
-        )
-    for diagnostic in result.warnings:
-        typer.echo(f"WARNING [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}")
+    result = _parse_cli_input(input_file)
+    _emit_validation_diagnostics(result)
     if not result.valid or result.data is None:
         raise typer.Exit(code=2)
     typer.echo(
@@ -54,14 +1008,8 @@ def validate(input_file: str) -> None:
 @app.command("graph")
 def graph_summary(input_file: str) -> None:
     """Validate an input file, build its graph, and report node/edge counts."""
-    result = parse_file(input_file)
-    for diagnostic in result.errors:
-        typer.echo(
-            f"ERROR [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}",
-            err=True,
-        )
-    for diagnostic in result.warnings:
-        typer.echo(f"WARNING [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}")
+    result = _parse_cli_input(input_file)
+    _emit_validation_diagnostics(result)
     if not result.valid or result.data is None:
         raise typer.Exit(code=2)
     try:
@@ -86,14 +1034,8 @@ def analyze(
     max_expansions: int = typer.Option(100_000, "--max-expansions", min=1, max=1_000_000),
 ) -> None:
     """Find bounded paths from one source to one or more targets."""
-    validation = parse_file(input_file)
-    for diagnostic in validation.errors:
-        typer.echo(
-            f"ERROR [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}",
-            err=True,
-        )
-    for diagnostic in validation.warnings:
-        typer.echo(f"WARNING [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}")
+    validation = _parse_cli_input(input_file)
+    _emit_validation_diagnostics(validation)
     if not validation.valid or validation.data is None:
         raise typer.Exit(code=2)
     try:
@@ -107,7 +1049,19 @@ def analyze(
             max_paths=max_paths,
             max_expansions=max_expansions,
         )
-    except (AnalysisError, GraphBuildError) as exc:
+        transitions = evaluate_membership_transitions(validation.data)
+        permissions = (
+            *evaluate_generic_all_permissions(validation.data),
+            *evaluate_generic_write_permissions(validation.data),
+            *evaluate_force_change_password_permissions(validation.data),
+            *evaluate_write_dacl_permissions(validation.data),
+            *evaluate_write_owner_permissions(validation.data),
+            *evaluate_all_extended_rights_permissions(validation.data),
+            *evaluate_dcsync_permissions(validation.data),
+        )
+        computer_relationships = evaluate_computer_relationships(validation.data)
+        unmodeled = evaluate_unmodeled_observations(validation.data)
+    except (AnalysisError, GraphBuildError, RuleEvaluationError) as exc:
         typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
 
@@ -116,6 +1070,51 @@ def analyze(
             f"Mode: {AnalysisMode(result.mode).value}; source: {result.source_id}"
         )
     )
+    typer.echo(f"Recognized direct or nested privileged-group memberships: {len(transitions)}")
+    for transition in transitions:
+        typer.echo(
+            _escape_terminal_text(
+                f"  {transition.rule.rule_id} v{transition.rule.version}: "
+                f"{transition.source_id} -> {transition.privilege_group} ({transition.target_id}); "
+                f"evidence={transition.relationship_id}. Current account state and token "
+                "are unverified."
+            )
+        )
+    typer.echo(f"Observed supported ACL ACEs requiring review: {len(permissions)}")
+    for permission in permissions:
+        typer.echo(
+            _escape_terminal_text(
+                f"  {permission.rule.rule_id} v{permission.rule.version}: "
+                f"{permission.source_id} -{permission.rule.relationship_type}-> "
+                f"{permission.target_id}; "
+                f"evidence={','.join(permission.relationship_ids)}. Effective access is unverified."
+            )
+        )
+    typer.echo(
+        f"Observed computer access/session relationships requiring review: "
+        f"{len(computer_relationships)}"
+    )
+    for relationship in computer_relationships:
+        typer.echo(
+            _escape_terminal_text(
+                f"  {relationship.rule.rule_id} v{relationship.rule.version}: "
+                f"{relationship.source_id} -{relationship.rule.relationship_type}-> "
+                f"{relationship.target_id}; evidence={relationship.relationship_id}. "
+                "Current applicability is unverified."
+            )
+        )
+    typer.echo(
+        f"Observed relationships outside implemented rule scope: {len(unmodeled)} "
+        "(retained, but no finding is generated)"
+    )
+    for observation in unmodeled:
+        typer.echo(
+            _escape_terminal_text(
+                f"  {observation.relationship_id}: {observation.source_id} "
+                f"-{observation.relationship_type}-> {observation.target_id}; "
+                f"{observation.reason}"
+            )
+        )
     for index, path in enumerate(result.paths, start=1):
         typer.echo(
             _escape_terminal_text(
@@ -187,23 +1186,35 @@ def report(
     max_path_length: int = typer.Option(8, "--max-path-length", min=0, max=32),
     max_paths: int = typer.Option(100, "--max-paths", min=1, max=10_000),
     max_expansions: int = typer.Option(100_000, "--max-expansions", min=1, max=1_000_000),
-    report_format: str = typer.Option("terminal", "--format"),
+    report_format: str = typer.Option("html", "--format"),
+    include_identifiers: bool = typer.Option(False, "--include-identifiers"),
     output: str | None = typer.Option(None, "--output", "-o"),
     force: bool = typer.Option(False, "--force"),
+    record_run: bool = typer.Option(
+        False, "--record-run", help="Persist this run's provenance in the local workspace."
+    ),
 ) -> None:
-    """Create an evidence-linked terminal or JSON report."""
-    if report_format not in {"terminal", "json"}:
-        typer.echo("ERROR: --format must be 'terminal' or 'json'", err=True)
-        raise typer.Exit(code=2)
-    if force and output is None:
-        typer.echo("ERROR: --force requires --output", err=True)
-        raise typer.Exit(code=2)
-    validation = parse_file(input_file)
-    for diagnostic in validation.errors:
+    """Create an evidence-linked report in one or more local formats."""
+    all_formats = ["html", "pdf", "md", "json", "csv", "svg"]
+    formats = all_formats if report_format == "all" else report_format.split(",")
+    allowed_formats = {"terminal", *all_formats}
+    if (
+        not formats
+        or any(kind not in allowed_formats for kind in formats)
+        or len(set(formats)) != len(formats)
+    ):
         typer.echo(
-            f"ERROR [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}",
+            "ERROR: --format must be terminal, json, html, md, csv, pdf, all, "
+            "or a comma-separated list",
             err=True,
         )
+        raise typer.Exit(code=2)
+    multiple = len(formats) > 1
+    if force and output is None and not multiple:
+        typer.echo("ERROR: --force requires --output", err=True)
+        raise typer.Exit(code=2)
+    validation = _parse_cli_input(input_file)
+    _emit_validation_diagnostics(validation)
     if not validation.valid or validation.data is None:
         raise typer.Exit(code=2)
     warnings = tuple(
@@ -225,24 +1236,97 @@ def report(
         typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
 
+    if record_run:
+        try:
+            run_id = _record_run(
+                input_file,
+                kind="report",
+                document=analysis_report.model_dump(mode="json"),
+                report_schema_version=analysis_report.report_schema_version,
+                input_fingerprint=analysis_report.input_fingerprint,
+                analysis_configuration={
+                    "source_id": analysis_report.analysis.source_id,
+                    "target_ids": analysis_report.analysis.target_ids,
+                    "mode": analysis_report.analysis.mode.value,
+                    "max_path_length": analysis_report.analysis.max_path_length,
+                    "max_paths": analysis_report.analysis.max_paths,
+                    "max_expansions": analysis_report.analysis.max_expansions,
+                },
+                result_summary={
+                    "finding_count": analysis_report.summary.finding_count,
+                    "returned_paths": len(analysis_report.analysis.returned_paths),
+                    "known_omitted_candidates": len(
+                        analysis_report.analysis.known_omitted_candidates
+                    ),
+                    "complete": analysis_report.analysis.complete,
+                    "truncated": analysis_report.analysis.truncated,
+                    "stop_reason": analysis_report.analysis.stop_reason,
+                },
+                findings=[item.model_dump(mode="json") for item in analysis_report.findings],
+            )
+        except (WorkspaceError, LifecycleError, OSError) as exc:
+            typer.echo(f"ERROR [RunRecordError]: {_escape_terminal_text(str(exc))}", err=True)
+            raise typer.Exit(code=2) from exc
+        typer.echo(f"Recorded analysis run {run_id}", err=True)
+
     try:
-        content = (
-            serialize_json_report(analysis_report)
-            if report_format == "json"
-            else render_terminal_report(analysis_report)
+        output_report = (
+            analysis_report if include_identifiers else pseudonymize_report(analysis_report)
         )
-    except ReportSizeError as exc:
-        typer.echo(f"ERROR [ReportSizeError]: {_escape_terminal_text(str(exc))}", err=True)
+        renderers: dict[str, Callable[[AnalysisReport], str | bytes]] = {
+            "json": serialize_json_report,
+            "html": render_html_report,
+            "md": render_markdown_report,
+            "csv": render_csv_report,
+            "pdf": render_pdf_report,
+            "svg": render_svg_report,
+            "terminal": render_terminal_report,
+        }
+        rendered = {kind: renderers[kind](output_report) for kind in formats}
+    except (ReportSizeError, PDFReportError) as exc:
+        typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
-    if output is None:
-        typer.echo(content, nl=False)
+    if not multiple:
+        content = rendered[formats[0]]
+        if output is None:
+            if isinstance(content, bytes):
+                typer.echo("ERROR: binary reports require --output", err=True)
+                raise typer.Exit(code=2)
+            typer.echo(content, nl=False)
+            return
+        try:
+            written = write_report_content(content, output, overwrite=force)
+        except ReportWriteError as exc:
+            typer.echo(f"ERROR [ReportWriteError]: {_escape_terminal_text(str(exc))}", err=True)
+            raise typer.Exit(code=2) from exc
+        typer.echo(_escape_terminal_text(f"Wrote {formats[0]} report to {written}"))
         return
+
     try:
-        written = write_report_content(content, output, overwrite=force)
-    except ReportWriteError as exc:
-        typer.echo(f"ERROR [ReportWriteError]: {_escape_terminal_text(str(exc))}", err=True)
+        directory = Path(output) if output is not None else workspace_path() / "reports"
+        if output is not None and not directory.exists():
+            directory.mkdir(mode=0o700, parents=False)
+        directory_info = directory.stat()
+        if (
+            directory.is_symlink()
+            or not directory.is_dir()
+            or directory_info.st_uid != os.geteuid()
+            or stat.S_IMODE(directory_info.st_mode) != 0o700
+        ):
+            raise WorkspaceError("multi-format output must be a private directory with mode 0700")
+        output_paths = [(kind, directory / f"report.{kind}") for kind in rendered]
+        if not force and any(path.exists() for _, path in output_paths):
+            raise ReportWriteError(
+                "one or more report files already exist; use --force to replace them"
+            )
+        written_paths = []
+        for kind, path in output_paths:
+            written_paths.append(write_report_content(rendered[kind], path, overwrite=force))
+    except (ReportWriteError, WorkspaceError, OSError) as exc:
+        typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
-    typer.echo(_escape_terminal_text(f"Wrote {report_format} report to {written}"))
+    for written in written_paths:
+        typer.echo(_escape_terminal_text(f"Wrote report to {written}"))
 
 
 @app.command()
@@ -262,18 +1346,12 @@ def compare(
     if force and output is None:
         typer.echo("ERROR: --force requires --output", err=True)
         raise typer.Exit(code=2)
-    before_validation, after_validation = parse_file(before_file), parse_file(after_file)
+    before_validation, after_validation = (
+        _parse_cli_input(before_file),
+        _parse_cli_input(after_file),
+    )
     for label, validation in (("before", before_validation), ("after", after_validation)):
-        for diagnostic in validation.errors:
-            typer.echo(
-                f"ERROR [{label}:{diagnostic.code}] {diagnostic.location}: {diagnostic.message}",
-                err=True,
-            )
-        for diagnostic in validation.warnings:
-            typer.echo(
-                f"WARNING [{label}:{diagnostic.code}] {diagnostic.location}: {diagnostic.message}",
-                err=True,
-            )
+        _emit_validation_diagnostics(validation, label=label)
     if (
         not before_validation.valid
         or not after_validation.valid
@@ -323,21 +1401,16 @@ def investigate(
     max_expansions: int = typer.Option(100_000, "--max-expansions", min=1, max=1_000_000),
     output: str | None = typer.Option(None, "--output", "-o"),
     force: bool = typer.Option(False, "--force"),
+    record_run: bool = typer.Option(
+        False, "--record-run", help="Persist this run's provenance in the local workspace."
+    ),
 ) -> None:
     """Create an evidence-linked investigation and hypothetical review report."""
     if force and output is None:
         typer.echo("ERROR: --force requires --output", err=True)
         raise typer.Exit(code=2)
-    validation = parse_file(input_file)
-    for diagnostic in validation.errors:
-        typer.echo(
-            f"ERROR [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}", err=True
-        )
-    for diagnostic in validation.warnings:
-        typer.echo(
-            f"WARNING [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}",
-            err=True,
-        )
+    validation = _parse_cli_input(input_file)
+    _emit_validation_diagnostics(validation)
     if not validation.valid or validation.data is None:
         raise typer.Exit(code=2)
     try:
@@ -351,7 +1424,40 @@ def investigate(
             max_paths=max_paths,
             max_expansions=max_expansions,
         )
-        content = serialize_investigation(build_investigation_report(validation.data, result))
+        investigation_report = build_investigation_report(validation.data, result)
+        content = serialize_investigation(investigation_report)
+        if record_run:
+            embedded = investigation_report["analysis_report"]
+            analysis = embedded["analysis"]
+            run_id = _record_run(
+                input_file,
+                kind="investigation",
+                document=investigation_report,
+                report_schema_version=embedded["report_schema_version"],
+                input_fingerprint=embedded["input_fingerprint"],
+                analysis_configuration={
+                    "source_id": analysis["source_id"],
+                    "target_ids": analysis["target_ids"],
+                    "mode": analysis["mode"],
+                    "max_path_length": analysis["max_path_length"],
+                    "max_paths": analysis["max_paths"],
+                    "max_expansions": analysis["max_expansions"],
+                },
+                result_summary={
+                    "finding_count": embedded["summary"]["finding_count"],
+                    "case_count": len(investigation_report["cases"]),
+                    "remediation_candidate_count": len(
+                        investigation_report["remediation_candidates"]
+                    ),
+                    "returned_paths": len(analysis["returned_paths"]),
+                    "known_omitted_candidates": len(analysis["known_omitted_candidates"]),
+                    "complete": analysis["complete"],
+                    "truncated": analysis["truncated"],
+                    "stop_reason": analysis["stop_reason"],
+                },
+                findings=list(embedded["findings"]),
+            )
+            typer.echo(f"Recorded analysis run {run_id}", err=True)
         if output is None:
             typer.echo(content, nl=False)
         else:
@@ -362,7 +1468,10 @@ def investigate(
         GraphBuildError,
         FindingGenerationError,
         InvestigationError,
+        LifecycleError,
         ReportSizeError,
+        WorkspaceError,
+        OSError,
     ) as exc:
         typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
@@ -386,17 +1495,10 @@ def export(
     if force and output is None:
         typer.echo("ERROR: --force requires --output", err=True)
         raise typer.Exit(code=2)
-    validation = parse_file(input_file)
-    for diagnostic in validation.errors:
-        typer.echo(
-            f"ERROR [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}", err=True
-        )
+    validation = _parse_cli_input(input_file)
+    _emit_validation_diagnostics(validation)
     if not validation.valid or validation.data is None:
         raise typer.Exit(code=2)
-    for diagnostic in validation.warnings:
-        typer.echo(
-            f"WARNING [{diagnostic.code}] {diagnostic.location}: {diagnostic.message}", err=True
-        )
     try:
         content = serialize_opengraph_export(validation.data)
     except (ExportError, ReportSizeError) as exc:

@@ -81,7 +81,12 @@ def test_schema_and_identifier_errors_have_locations(value: Any, location: str) 
 def test_unsupported_relationship_is_an_error_not_an_accepted_record() -> None:
     value = _minimal(
         relationships=[
-            {"id": "SYN-R1", "source_id": "SYN-U1", "target_id": "SYN-G1", "type": "admin_to"}
+            {
+                "id": "SYN-R1",
+                "source_id": "SYN-U1",
+                "target_id": "SYN-G1",
+                "type": "unknown_relationship",
+            }
         ]
     )
     result = validate_value(value)
@@ -109,6 +114,95 @@ def test_member_of_requires_member_and_group_endpoint_types() -> None:
     assert not wrong_target.valid and not wrong_source.valid
     assert any(item.code == "invalid_relationship_endpoint_type" for item in wrong_target.errors)
     assert any(item.location == "$.relationships[0].source_id" for item in wrong_source.errors)
+
+
+def test_computer_relationships_require_principal_and_computer_endpoints() -> None:
+    base = _minimal(
+        objects=[
+            {"id": "SYN-U1", "type": "user"},
+            {"id": "SYN-PC1", "type": "computer"},
+        ],
+        relationships=[
+            {"id": "SYN-ADMIN", "source_id": "SYN-U1", "target_id": "SYN-PC1", "type": "admin_to"},
+            {
+                "id": "SYN-SESSION",
+                "source_id": "SYN-U1",
+                "target_id": "SYN-PC1",
+                "type": "has_session",
+            },
+        ],
+    )
+    assert validate_value(base).valid
+
+    invalid_target = _minimal(
+        objects=[{"id": "SYN-U1", "type": "user"}, {"id": "SYN-G1", "type": "group"}],
+        relationships=[
+            {"id": "SYN-R1", "source_id": "SYN-U1", "target_id": "SYN-G1", "type": "can_rdp"}
+        ],
+    )
+    result = validate_value(invalid_target)
+    assert not result.valid
+    assert any(item.location == "$.relationships[0].target_id" for item in result.errors)
+
+    invalid_source = _minimal(
+        objects=[{"id": "SYN-DOMAIN", "type": "domain"}, {"id": "SYN-PC1", "type": "computer"}],
+        relationships=[
+            {"id": "SYN-R1", "source_id": "SYN-DOMAIN", "target_id": "SYN-PC1", "type": "can_rdp"}
+        ],
+    )
+    result = validate_value(invalid_source)
+    assert not result.valid
+    assert any(item.location == "$.relationships[0].source_id" for item in result.errors)
+
+
+def test_delegation_relationships_require_supported_principals_and_computer_targets() -> None:
+    objects = [
+        {"id": "SYN-U1", "type": "user"},
+        {"id": "SYN-G1", "type": "group"},
+        {"id": "SYN-PC1", "type": "computer"},
+        {"id": "SYN-D1", "type": "domain"},
+    ]
+    valid = _minimal(
+        objects=objects,
+        relationships=[
+            {
+                "id": "SYN-DELEGATE",
+                "source_id": "SYN-U1",
+                "target_id": "SYN-PC1",
+                "type": "allowed_to_delegate",
+            },
+            {
+                "id": "SYN-ACT",
+                "source_id": "SYN-G1",
+                "target_id": "SYN-PC1",
+                "type": "allowed_to_act",
+            },
+        ],
+    )
+    assert validate_value(valid).valid
+
+    invalid = _minimal(
+        objects=objects,
+        relationships=[
+            {
+                "id": "SYN-BAD-DELEGATE",
+                "source_id": "SYN-G1",
+                "target_id": "SYN-PC1",
+                "type": "allowed_to_delegate",
+            },
+            {
+                "id": "SYN-BAD-ACT",
+                "source_id": "SYN-U1",
+                "target_id": "SYN-D1",
+                "type": "allowed_to_act",
+            },
+        ],
+    )
+    result = validate_value(invalid)
+    assert not result.valid
+    assert {
+        item.location for item in result.errors if item.code == "invalid_relationship_endpoint_type"
+    } == {"$.relationships[0].source_id", "$.relationships[1].target_id"}
 
 
 def test_multiple_errors_are_reported_in_stable_order() -> None:
@@ -873,7 +967,10 @@ def test_unix_socket_input_is_rejected(tmp_path: Path) -> None:
     socket_path = tmp_path / "input.sock"
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        server.bind(str(socket_path))
+        try:
+            server.bind(str(socket_path))
+        except PermissionError as exc:
+            pytest.skip(f"environment does not permit Unix socket creation: {exc}")
         result = parse_file(socket_path)
     finally:
         server.close()

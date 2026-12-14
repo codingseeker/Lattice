@@ -1,6 +1,6 @@
 # Snapshot comparison (M10)
 
-`lattice compare BEFORE AFTER --source ID --target ID [--target ID ...]` compares two already supplied schema 1.0 JSON files. It is offline and does not collect or synchronize directory data. The JSON output has `comparison_schema_version: "1.0"`; it does not alter the existing analysis report schema 1.1.
+`lattice compare BEFORE AFTER --source ID --target ID [--target ID ...]` compares two already supplied schema 1.0 JSON files. It is offline and does not collect or synchronize directory data. The JSON output has `comparison_schema_version: "1.0"`; it does not alter analysis report schema 1.4.
 
 ## CLI output contract
 
@@ -14,7 +14,9 @@ The schema versions must match. Optional metadata `lattice_snapshot_source` and 
 
 `lattice_snapshot_id` is reported but does not participate in identity matching. `lattice_snapshot_time`, when supplied, must be timezone-aware ISO 8601; if both times exist, `after` must not precede `before`. Missing times are reported as unknown. `lattice_snapshot_complete` is a producer assertion for the declared scope. A record absent on one side is `added` only when the before snapshot is declared complete, and `removed` only when the after snapshot is declared complete. Missing or false completeness results in `possibly_added` or `possibly_removed`, respectively. Lattice cannot verify these assertions. Parsing and existing strict validation still reject malformed data, unsupported schema versions, duplicate IDs, and dangling references.
 
-Changes include before and after records. Object properties are compared by exact normalized JSON value; relationship comparison includes directed endpoints, type, and provenance. Schema 1.0 only allows `member_of`; unsupported types remain input errors rather than comparison events. A relationship ID that changes is represented as an add plus a removal when completeness and identity support those conclusions.
+SharpHound imports set `lattice_snapshot_complete=false`, a single time only when all categories agree, and no source/scope identity. Imported snapshots therefore compare only as `qualified` unless the operator supplies verified identity metadata; the output repeats this limitation instead of implying verification.
+
+Changes include before and after records. Object properties are compared by exact normalized JSON value; relationship comparison includes directed endpoints, type, and provenance. Schema 1.0 accepts the documented relationship allowlist (`member_of`, selected ACL rights, replication rights, computer/session relationships, and delegation observations); unknown types remain input errors rather than comparison events. A relationship ID that changes is represented as an add plus a removal when completeness and identity support those conclusions. Each snapshot also carries a canonical SHA-256 content `fingerprint` and `compatibility.content_identical`, so identical labels with different content are visible instead of being treated as the same snapshot.
 
 ## Analysis impact
 

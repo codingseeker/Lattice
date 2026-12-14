@@ -9,7 +9,7 @@
       "id": "SYN-REL-003",
       "source_id": "SYN-USER-003",
       "target_id": "SYN-COMPUTER-001",
-      "type": "admin_to"
+      "type": "unknown_relationship"
     }
   ]
 }

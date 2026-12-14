@@ -133,7 +133,17 @@ def test_terminal_report_escapes_untrusted_identifiers(tmp_path: Path) -> None:
 
     result = runner.invoke(
         app,
-        ["report", str(input_path), "--source", source_id, "--target", target_id],
+        [
+            "report",
+            str(input_path),
+            "--source",
+            source_id,
+            "--target",
+            target_id,
+            "--format",
+            "terminal",
+            "--include-identifiers",
+        ],
     )
 
     assert result.exit_code == 0, result.output
@@ -907,7 +917,10 @@ def test_report_writer_refuses_socket_destination(tmp_path: Path) -> None:
     destination = tmp_path / "report.sock"
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        sock.bind(str(destination))
+        try:
+            sock.bind(str(destination))
+        except PermissionError as exc:
+            pytest.skip(f"environment does not permit Unix socket creation: {exc}")
         with pytest.raises(ReportWriteError, match="non-regular output path"):
             write_report_content("replacement\n", destination, overwrite=True)
         assert stat.S_ISSOCK(destination.lstat().st_mode)

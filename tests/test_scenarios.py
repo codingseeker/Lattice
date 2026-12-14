@@ -145,7 +145,7 @@ def test_path_limit_scenario_separates_returned_and_known_omitted_evidence() -> 
     assert validation.valid and validation.data is not None
     report = build_report(validation.data, first)
     payload = json.loads(serialize_json_report(report))
-    assert payload["report_schema_version"] == "1.1"
+    assert payload["report_schema_version"] == "1.4"
     assert [
         edge["relationship_id"]
         for edge in payload["analysis"]["returned_paths"][0]["relationships"]

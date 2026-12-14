@@ -67,6 +67,7 @@ def test_json_report_preserves_zero_width_and_separator_characters(tmp_path: Pat
             target_id,
             "--format",
             "json",
+            "--include-identifiers",
         ],
     )
 
@@ -76,7 +77,18 @@ def test_json_report_preserves_zero_width_and_separator_characters(tmp_path: Pat
     assert payload["analysis"]["target_ids"] == [target_id]
 
     terminal_result = runner.invoke(
-        app, ["report", str(input_path), "--source", source_id, "--target", target_id]
+        app,
+        [
+            "report",
+            str(input_path),
+            "--source",
+            source_id,
+            "--target",
+            target_id,
+            "--format",
+            "terminal",
+            "--include-identifiers",
+        ],
     )
 
     assert terminal_result.exit_code == 0, terminal_result.output
@@ -106,7 +118,17 @@ def test_terminal_report_escapes_untrusted_identifiers(tmp_path: Path) -> None:
 
     result = runner.invoke(
         app,
-        ["report", str(input_path), "--source", source_id, "--target", target_id],
+        [
+            "report",
+            str(input_path),
+            "--source",
+            source_id,
+            "--target",
+            target_id,
+            "--format",
+            "terminal",
+            "--include-identifiers",
+        ],
     )
 
     assert result.exit_code == 0, result.output

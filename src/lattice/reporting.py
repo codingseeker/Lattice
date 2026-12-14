@@ -1,10 +1,16 @@
 """Deterministic JSON and terminal rendering for Lattice analysis reports."""
 
+import csv
+import hashlib
+import html
+import importlib
+import io
 import json
 import os
 import secrets
 import stat
 import tempfile
+import textwrap
 from pathlib import Path
 
 from lattice.findings import AnalysisReport, Finding
@@ -18,6 +24,19 @@ def _terminal_identifier(value: str) -> str:
     return _escape_terminal_text(value)
 
 
+def _markdown_text(value: str) -> str:
+    """Escape untrusted text before placing it in a Markdown report."""
+    value = _escape_terminal_text(value)
+    for character in ("\\", "`", "*", "_", "{", "}", "[", "]", "<", ">", "#", "|", "!"):
+        value = value.replace(character, "\\" + character)
+    return value.replace("\n", "\\n").replace("\r", "\\r")
+
+
+def _markdown_code(value: str) -> str:
+    """Represent an untrusted identifier inside a single-line Markdown code span."""
+    return "`" + _terminal_identifier(value).replace("`", "\\x60") + "`"
+
+
 class ReportWriteError(OSError):
     """Raised when a report cannot be written completely and safely."""
 
@@ -26,9 +45,9 @@ class ReportSizeError(ValueError):
     """Raised when a serialized report exceeds the documented byte limit."""
 
 
-def _check_report_size(content: str) -> None:
+def _check_report_size(content: str | bytes) -> None:
     try:
-        byte_count = len(content.encode("utf-8"))
+        byte_count = len(content if isinstance(content, bytes) else content.encode("utf-8"))
     except UnicodeEncodeError as exc:
         raise ReportSizeError("report contains text that cannot be encoded as UTF-8") from exc
     if byte_count > MAX_REPORT_BYTES:
@@ -47,6 +66,334 @@ def serialize_json_report(report: AnalysisReport) -> str:
         )
         + "\n"
     )
+    _check_report_size(content)
+    return content
+
+
+def pseudonymize_report(report: AnalysisReport, *, salt: bytes | None = None) -> AnalysisReport:
+    """Return a report with stable-within-report pseudonyms and no object names."""
+    report_value = report.model_dump(mode="json")
+    selected_salt = salt if salt is not None else secrets.token_bytes(32)
+    identifier_keys = {
+        "id",
+        "finding_id",
+        "object_id",
+        "relationship_id",
+        "source_id",
+        "target_id",
+        "target_ids",
+        "object_ids",
+    }
+    identifiers: set[str] = set()
+
+    def collect(value: object, key: str = "") -> None:
+        if isinstance(value, dict):
+            for child_key, child in value.items():
+                collect(child, child_key)
+        elif isinstance(value, list):
+            for child in value:
+                collect(child, key)
+        elif isinstance(value, str) and (key in identifier_keys or key.endswith("_id")):
+            identifiers.add(value)
+
+    collect(report_value)
+    aliases = {
+        item: "ID-" + hashlib.sha256(selected_salt + b"\0" + item.encode("utf-8")).hexdigest()[:16]
+        for item in sorted(identifiers)
+    }
+
+    def replace(value: object, key: str = "") -> object:
+        if isinstance(value, dict):
+            return {
+                child_key: (
+                    None
+                    if child_key == "name"
+                    else {
+                        provenance_key: (
+                            aliases.get(provenance_value, provenance_value)
+                            if provenance_key.endswith("_id") and isinstance(provenance_value, str)
+                            else "redacted"
+                        )
+                        for provenance_key, provenance_value in child.items()
+                    }
+                    if child_key == "provenance" and isinstance(child, dict)
+                    else replace(child, child_key)
+                )
+                for child_key, child in value.items()
+            }
+        if isinstance(value, list):
+            return [replace(child, key) for child in value]
+        if isinstance(value, str):
+            return aliases.get(value, value)
+        return value
+
+    return AnalysisReport.model_validate_json(json.dumps(replace(report_value)))
+
+
+def render_markdown_report(report: AnalysisReport) -> str:
+    """Render a stable Markdown report from saved structured analysis results."""
+    lines = [
+        "# Lattice Offline Analysis Report",
+        "",
+        f"- Report schema: {report.report_schema_version}",
+        f"- Tool: {report.tool_name} {report.tool_version}",
+        f"- Input fingerprint (SHA-256): `{report.input_fingerprint}`",
+        f"- Findings: {report.summary.finding_count}",
+        "",
+        "> Paths represent offline collection evidence and modeled connectivity. "
+        "They do not confirm live permissions or exploitability.",
+        "",
+        "## Findings",
+    ]
+    if not report.findings:
+        lines.extend(
+            ["", "No review findings were produced. This does not prove the environment is secure."]
+        )
+    for finding in report.findings:
+        lines.extend(
+            [
+                "",
+                f"### {_markdown_text(finding.title)}",
+                "",
+                f"- ID: {_markdown_code(finding.finding_id)}",
+                f"- Category: `{finding.category.value}`",
+                f"- Source: {_markdown_code(finding.source_id)}",
+                f"- Target: {_markdown_code(finding.target_id)}",
+                f"- Severity: {finding.severity.value}",
+                f"- Confidence: {finding.confidence.value}",
+                "",
+                _markdown_text(finding.explanation),
+                "",
+                "Evidence paths:",
+            ]
+        )
+        for path in finding.supporting_paths:
+            lines.append(
+                "- " + " → ".join(_markdown_code(object_id) for object_id in path.object_ids)
+            )
+            for edge in path.relationships:
+                lines.append(
+                    f"  - {_markdown_code(edge.relationship_id)}: "
+                    f"{_markdown_code(edge.source_id)} —{edge.relationship_type}→ "
+                    f"{_markdown_code(edge.target_id)}"
+                )
+        if finding.limitations:
+            lines.extend(
+                ["", "Limitations:", *[f"- {_markdown_text(item)}" for item in finding.limitations]]
+            )
+    content = "\n".join(lines) + "\n"
+    _check_report_size(content)
+    return content
+
+
+def render_html_report(report: AnalysisReport) -> str:
+    """Render a self-contained HTML report with escaped untrusted content."""
+
+    def escape(value: str) -> str:
+        return html.escape(_escape_terminal_text(value), quote=True)
+
+    lines = [
+        "<!doctype html>",
+        '<html lang="en"><head><meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width,initial-scale=1">',
+        "<title>Lattice Offline Analysis Report</title>",
+        "<style>body{font:16px/1.55 system-ui,sans-serif;max-width:1000px;margin:2rem auto;"
+        "padding:0 1rem;color:#172033;background:#fff}header,article{border:1px solid #d8deea;"
+        "border-radius:.6rem;padding:1.2rem;margin:1rem 0}header{background:#f4f6fa}"
+        "table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.5rem;"
+        "border-bottom:1px solid #d8deea}"
+        "code{overflow-wrap:anywhere}h2{margin-top:2rem}.muted{color:#526078}</style>",
+        "</head><body><header><h1>Lattice Offline Analysis Report</h1>",
+        f'<p class="muted">Tool {escape(report.tool_version)} · schema '
+        f"{escape(report.report_schema_version)}</p>",
+        f"<p>Input fingerprint (SHA-256): <code>{escape(report.input_fingerprint)}</code></p>",
+        f"<p>{report.summary.finding_count} finding(s)</p><table><thead><tr>"
+        "<th>Severity</th><th>Count</th></tr></thead><tbody>",
+    ]
+    for severity, count in sorted(report.summary.by_severity.items()):
+        lines.append(f"<tr><td>{escape(severity)}</td><td>{count}</td></tr>")
+    lines.extend(
+        [
+            "</tbody></table><p>Paths describe offline evidence; they do not verify live "
+            "permissions or exploitability.</p></header>",
+            "<h2>Findings</h2>",
+        ]
+    )
+    if not report.findings:
+        lines.append(
+            "<p>No review findings were produced. This does not prove the environment is "
+            "secure.</p>"
+        )
+    for finding in report.findings:
+        lines.extend(
+            [
+                "<article>",
+                f"<h3>{escape(finding.title)}</h3>",
+                f"<p><strong>{escape(finding.severity.value.upper())}</strong> · "
+                f"confidence {escape(finding.confidence.value)} · "
+                f"{escape(finding.category.value)}</p>",
+                f"<p>Finding ID: <code>{escape(finding.finding_id)}</code></p>",
+                f"<p>Objects: <code>{escape(finding.source_id)}</code> → "
+                f"<code>{escape(finding.target_id)}</code></p>",
+                f"<p>{escape(finding.explanation)}</p>",
+                "<h4>Evidence paths</h4>",
+            ]
+        )
+        for path in finding.supporting_paths:
+            lines.append("<ol>")
+            for edge in path.relationships:
+                lines.append(
+                    f"<li><code>{escape(edge.source_id)}</code> —{escape(edge.relationship_type)}→ "
+                    f"<code>{escape(edge.target_id)}</code> "
+                    f"(record <code>{escape(edge.relationship_id)}</code>)</li>"
+                )
+            lines.append("</ol>")
+        lines.append("<h4>Recommended actions</h4><ul>")
+        for recommendation in finding.recommendations:
+            lines.append(
+                f"<li>{escape(recommendation.action)} — {escape(recommendation.why)}"
+                f"<p>Inspect: {escape(recommendation.inspect_before_change)}</p>"
+                f"<p>Verify: {escape(recommendation.verification)}</p>"
+                f"<p>Operational risks: {escape(recommendation.operational_risks)}</p></li>"
+            )
+        lines.append("</ul><h4>Limitations</h4><ul>")
+        lines.extend(f"<li>{escape(item)}</li>" for item in finding.limitations)
+        lines.append("</ul></article>")
+    if report.warnings:
+        lines.append("<h2>Warnings</h2><ul>")
+        lines.extend(f"<li>{escape(item)}</li>" for item in report.warnings)
+        lines.append("</ul>")
+    lines.append("</body></html>")
+    content = "\n".join(lines) + "\n"
+    _check_report_size(content)
+    return content
+
+
+def render_csv_report(report: AnalysisReport) -> str:
+    """Render findings as CSV while neutralizing spreadsheet formula prefixes."""
+    output = io.StringIO(newline="")
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(
+        (
+            "finding_id",
+            "category",
+            "title",
+            "source_id",
+            "target_id",
+            "severity",
+            "confidence",
+            "evidence_relationship_ids",
+        )
+    )
+    for finding in report.findings:
+        values = (
+            finding.finding_id,
+            finding.category.value,
+            finding.title,
+            finding.source_id,
+            finding.target_id,
+            finding.severity.value,
+            finding.confidence.value,
+            ";".join(
+                edge.relationship_id
+                for path in finding.supporting_paths
+                for edge in path.relationships
+            ),
+        )
+        safe = tuple(
+            _escape_terminal_text(
+                "'" + value if value.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")) else value
+            )
+            for value in values
+        )
+        writer.writerow(safe)
+    content = output.getvalue()
+    _check_report_size(content)
+    return content
+
+
+def render_svg_report(report: AnalysisReport) -> str:
+    """Render evidence paths as a script-free, escaped SVG document."""
+
+    def escape(value: str) -> str:
+        return html.escape(_escape_terminal_text(value), quote=True)
+
+    rows: list[str] = []
+    row = 0
+    for finding in report.findings:
+        for path in finding.supporting_paths:
+            rows.append(
+                f'<text x="24" y="{28 + row * 34}" class="title">'
+                f"{escape(finding.title)} ({escape(finding.finding_id)})</text>"
+            )
+            row += 1
+            if not path.object_ids:
+                rows.append(f'<text x="24" y="{28 + row * 34}">No path objects</text>')
+                row += 1
+            for index, object_id in enumerate(path.object_ids):
+                y = 28 + row * 34
+                rows.append(
+                    f'<rect x="24" y="{y - 20}" width="300" height="26" rx="4"/>'
+                    f'<text x="34" y="{y}">{escape(object_id)}</text>'
+                )
+                if index < len(path.relationships):
+                    edge = path.relationships[index]
+                    rows.append(
+                        f'<text x="344" y="{y}">— {escape(edge.relationship_type)} →</text>'
+                    )
+                row += 1
+            row += 1
+    if not rows:
+        rows.append('<text x="24" y="40">No evidence paths in this report.</text>')
+        row = 1
+    content = (
+        '<svg xmlns="http://www.w3.org/2000/svg" role="img" '
+        'aria-labelledby="title description" viewBox="0 0 900 '
+        f'{max(80, 34 * row + 16)}">'
+        '<title id="title">Lattice evidence paths</title>'
+        '<desc id="description">Offline evidence paths from the analysis report.</desc>'
+        "<style>text{font:14px sans-serif;fill:#172033}rect{fill:#f4f6fa;"
+        "stroke:#9aa8be}.title{font-weight:bold}</style>" + "".join(rows) + "</svg>\n"
+    )
+    _check_report_size(content)
+    return content
+
+
+class PDFReportError(RuntimeError):
+    """Raised when the optional local PDF renderer is unavailable or fails."""
+
+
+def render_pdf_report(report: AnalysisReport) -> bytes:
+    """Render a printable local PDF without network or external assets."""
+    try:
+        pagesizes = importlib.import_module("reportlab.lib.pagesizes")
+        canvas_module = importlib.import_module("reportlab.pdfgen.canvas")
+    except ImportError as exc:
+        raise PDFReportError(
+            "PDF rendering requires reportlab; install with "
+            "python -m pip install 'lattice-ad-analysis[reports]'"
+        ) from exc
+    output = io.BytesIO()
+    try:
+        letter = pagesizes.letter
+        document = canvas_module.Canvas(output, pagesize=letter, pageCompression=1)
+        document.setTitle("Lattice Offline Analysis Report")
+        _, height = letter
+        y = height - 48
+        for raw_line in render_markdown_report(report).splitlines():
+            raw_line = _escape_terminal_text(raw_line)
+            safe_line = raw_line.encode("cp1252", errors="replace").decode("cp1252")
+            for line in textwrap.wrap(safe_line, width=92, replace_whitespace=False) or [""]:
+                if y < 48:
+                    document.showPage()
+                    y = height - 48
+                document.setFont("Helvetica", 9)
+                document.drawString(40, y, line)
+                y -= 13
+        document.save()
+    except Exception as exc:
+        raise PDFReportError("local PDF rendering failed") from exc
+    content = output.getvalue()
     _check_report_size(content)
     return content
 
@@ -405,7 +752,7 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
-def _write_staging_file(staging_fd: int, content: str) -> str:
+def _write_staging_file(staging_fd: int, content: str | bytes) -> str:
     """Create, write, flush, and sync an owner-only file inside the staging directory."""
     flags = (
         os.O_WRONLY
@@ -425,7 +772,7 @@ def _write_staging_file(staging_fd: int, content: str) -> str:
     else:
         raise OSError("could not create a temporary report file")
     try:
-        _write_all(fd, content.encode("utf-8"))
+        _write_all(fd, content if isinstance(content, bytes) else content.encode("utf-8"))
         os.fsync(fd)
     except BaseException:
         _remove_entry(name, staging_fd)
@@ -439,7 +786,7 @@ def _write_staging_file(staging_fd: int, content: str) -> str:
 
 
 def _write_report_content_descriptor_relative(
-    content: str, destination: Path, *, overwrite: bool
+    content: str | bytes, destination: Path, *, overwrite: bool
 ) -> Path:
     """Publish through pinned directory descriptors and a private staging directory."""
     parent_fd: int | None = None
@@ -512,7 +859,9 @@ def _write_report_content_descriptor_relative(
                 pass
 
 
-def _write_report_content_fallback(content: str, destination: Path, *, overwrite: bool) -> Path:
+def _write_report_content_fallback(
+    content: str | bytes, destination: Path, *, overwrite: bool
+) -> Path:
     """Path-based fallback for platforms without descriptor-relative primitives.
 
     This retains the previous temporary-file and ``os.replace``/``os.link``
@@ -523,16 +872,14 @@ def _write_report_content_fallback(content: str, destination: Path, *, overwrite
     temporary: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="\n",
+            mode="wb",
             prefix=f".{destination.name}.",
             suffix=".tmp",
             dir=destination.parent,
             delete=False,
         ) as stream:
             temporary = Path(stream.name)
-            stream.write(content)
+            stream.write(content if isinstance(content, bytes) else content.encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())
         if overwrite:
@@ -568,7 +915,9 @@ def _write_report_content_fallback(content: str, destination: Path, *, overwrite
                 pass
 
 
-def write_report_content(content: str, path: str | Path, *, overwrite: bool = False) -> Path:
+def write_report_content(
+    content: str | bytes, path: str | Path, *, overwrite: bool = False
+) -> Path:
     """Atomically write output text without replacing an existing file by default.
 
     On Linux and other POSIX platforms with descriptor-relative primitives, the

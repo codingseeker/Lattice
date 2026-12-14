@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime
 from typing import Any, cast
@@ -44,9 +45,33 @@ def _validate_snapshot(dataset: DirectoryDataset, label: str) -> tuple[Directory
     ]
 
 
+def _dataset_fingerprint(dataset: DirectoryDataset) -> str:
+    """Return a canonical content fingerprint independent of record ordering."""
+    canonical = {
+        "schema_version": dataset.schema_version,
+        "metadata": dataset.metadata,
+        "objects": [
+            item.model_dump(mode="json", exclude_none=True)
+            for item in sorted(dataset.objects, key=lambda item: item.id)
+        ],
+        "relationships": [
+            item.model_dump(mode="json", exclude_none=True)
+            for item in sorted(dataset.relationships, key=lambda item: item.id)
+        ],
+    }
+    encoded = json.dumps(
+        canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _snapshot_info(dataset: DirectoryDataset, label: str) -> dict[str, Any]:
     metadata = dataset.metadata
     info = {name: metadata.get(key) for name, key in SNAPSHOT_KEYS.items()}
+    info["fingerprint"] = _dataset_fingerprint(dataset)
+    identity_note = metadata.get("snapshot_identity_note")
+    if isinstance(identity_note, str) and identity_note.strip():
+        info["identity_note"] = identity_note
     for name in ("id", "source", "scope", "time"):
         value = info[name]
         if value is not None and (not isinstance(value, str) or not value.strip()):
@@ -80,6 +105,14 @@ def _identity_status(before: dict[str, Any], after: dict[str, Any]) -> tuple[str
         if left is None or right is None:
             notes.append(f"{SNAPSHOT_KEYS[key]} is missing on at least one snapshot")
     return ("verified" if not notes else "uncertain", notes)
+
+
+def _collection_categories(dataset: DirectoryDataset) -> set[str] | None:
+    """Return explicitly observed collection categories, when the adapter recorded them."""
+    value = dataset.metadata.get("categories")
+    if not isinstance(value, str):
+        return None
+    return {item.strip() for item in value.split(",") if item.strip()}
 
 
 def _diff_records(
@@ -271,6 +304,12 @@ def compare_snapshots(
         if after_time < before_time:
             raise SnapshotComparisonError("after snapshot time precedes before snapshot time")
     identity_status, warnings = _identity_status(before_info, after_info)
+    for label, info in (("before", before_info), ("after", after_info)):
+        identity_note = info.get("identity_note")
+        if isinstance(identity_note, str):
+            warnings.append(f"{label} snapshot identity limitation: {identity_note}")
+    before_categories = _collection_categories(before)
+    after_categories = _collection_categories(after)
     warnings.extend(before_warnings)
     warnings.extend(after_warnings)
     identity_verified = identity_status == "verified"
@@ -294,6 +333,16 @@ def compare_snapshots(
         warnings.append("before snapshot is declared incomplete; absent records are not removals")
     if after_info["complete"] is False:
         warnings.append("after snapshot is declared incomplete; absent records are not removals")
+    if before_categories is None or after_categories is None:
+        warnings.append("collection category coverage is unavailable on at least one snapshot")
+    else:
+        no_longer_visible = sorted(before_categories - after_categories)
+        if no_longer_visible:
+            warnings.append(
+                "collection categories no longer visible after: "
+                + ", ".join(no_longer_visible)
+                + "; this is a coverage difference, not evidence of record deletion"
+            )
     before_complete = before_info["complete"] is True
     after_complete = after_info["complete"] is True
 
@@ -388,9 +437,27 @@ def compare_snapshots(
             "status": "compatible" if identity_verified else "qualified",
             "schema_version": before.schema_version,
             "identity_status": identity_status,
+            "content_identical": before_info["fingerprint"] == after_info["fingerprint"],
             "before_snapshot": before_info,
             "after_snapshot": after_info,
             "warnings": sorted(set(warnings)),
+        },
+        "collection_coverage": {
+            "before_categories": sorted(before_categories)
+            if before_categories is not None
+            else None,
+            "after_categories": sorted(after_categories) if after_categories is not None else None,
+            "newly_visible": (
+                sorted(after_categories - before_categories)
+                if before_categories is not None and after_categories is not None
+                else None
+            ),
+            "no_longer_visible": (
+                sorted(before_categories - after_categories)
+                if before_categories is not None and after_categories is not None
+                else None
+            ),
+            "absence_means_deletion": False,
         },
         "nodes": {"changes": node_changes},
         "relationships": {"changes": relationship_changes},

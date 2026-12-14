@@ -15,6 +15,7 @@
 | Provenance source | 2,048 characters |
 | Validation diagnostics | 100, followed by an omission notice |
 | Diagnostic location component or duplicate-key echo | 64 characters per component/key, plus an ellipsis marker |
+| Escaped diagnostic text | 4,096 characters per location/message, plus an ellipsis marker |
 | Analyzed graph | 100,000 nodes and 100,000 edges |
 | Path length | default 8, maximum 32 |
 | Returned paths | default 100, maximum 10,000 |
@@ -56,10 +57,16 @@ with the `unsupported_input_type` diagnostic before their contents are read.
   before passing it to Lattice. The explicit `-` input argument is the supported
   way to read a pipe or redirect: it reads bounded bytes from standard input
   rather than opening an arbitrary special file by path.
+- SharpHound import executes nothing from the source and never persists raw
+  source records, which can contain secret-bearing attributes. It stores the
+  normalized dataset plus a SHA-256 source manifest (source file digest, byte
+  count, and per-category digests) so the input identity remains verifiable.
+  A normalized dataset that fails semantic validation is rejected before it is
+  written, rather than imported and failing at analysis time.
 
 ## Diagnostic and local-output safety
 
-- Every diagnostic location and message is escaped when the diagnostic is constructed. C0/C1 terminal controls, Unicode bidi overrides, zero-width formatting characters, line/paragraph separators, and lone surrogates become printable `\xNN`/`\uNNNN` text, so a hostile metadata key or duplicate field cannot inject ANSI sequences, hide identifiers, forge or break report lines, or break terminal encoding. Machine-readable JSON is not passed through this terminal escaper, so JSON data remains unchanged. This is defense in depth: terminal output is still untrusted text and should not be interpreted as a control channel.
+- Every diagnostic location and message is escaped when the diagnostic is constructed. C0/C1 terminal controls, Unicode bidi overrides, zero-width formatting characters, line/paragraph separators, and lone surrogates become printable `\xNN`/`\uNNNN` text, and the escaped result is capped at 4,096 characters with an ellipsis marker, so a hostile metadata key, duplicate field, or adversarial filesystem path cannot inject ANSI sequences, hide identifiers, forge or break report lines, flood a terminal/log, or break terminal encoding. Machine-readable JSON is not passed through this terminal escaper, so JSON data remains unchanged. This is defense in depth: terminal output is still untrusted text and should not be interpreted as a control channel.
 - Report, comparison, investigation, and OpenGraph output files are written through an owner-only `0600` file inside a private staging directory (`0700`) and published relative to pinned parent and staging directory descriptors where the platform provides them. The staging directory is opened without following symlinks and verified from its descriptor to be owned by the effective UID with no group or other permissions. Without `--force`, descriptor-relative hard-link publication cannot replace an existing destination. With `--force`, an existing destination may be replaced only after the trust check, re-applied to the entry present at publication; an absent destination is created only with hard-link publication, so a concurrent creator wins rather than being replaced, even with `--force`.
 - `--force` replacement of an existing destination is permitted only when the directory is not writable by group or other, or when it is a root-owned sticky directory, Lattice is not root, and the existing destination is owned by the effective UID. Replacement is refused in a group- or other-writable non-sticky directory, in a sticky directory owned by another non-root UID, in a sticky directory owned by the process UID, and for root in any group- or other-writable directory. A destination absent at initial inspection is never replaced, even with `--force`, and is created by hard link instead. The diagnostic recommends a dedicated output directory. The final rename is not type-conditional; the protection comes from pinned directories, hard-link creation for initially absent destinations, and the replacement trust gate, not from an atomic type check.
 - The writer refuses to replace directories, devices, FIFOs, sockets, and other non-regular destinations, including with `--force`. A symlink destination is replaced as a link; its target is never written through. Replacing one hard-link entry leaves other links to the original inode unchanged.

@@ -145,9 +145,10 @@ def _validate_payload(payload: dict[str, Any]) -> None:
 
     Validation mirrors the reviewed CE v9.8.0 node/edge JSON requirements:
     nodes require a non-empty string ``id`` and 1-3 ``kinds``; edges require
-    ``start``/``end`` endpoint objects with ``value`` and ``kind`` matching
-    ``^[A-Za-z0-9_]+$``; property values must be primitives; the reserved
-    ``objectid`` property and ``tag_`` kind prefix are never emitted.
+    ``start``/``end`` endpoint objects with a non-empty ``value``, optional
+    ``kind`` matching ``^[A-Za-z0-9_]+$``, and ``match_by: "id"``; property
+    values must be primitives; the reserved ``objectid`` property and ``tag_``
+    kind prefix are never emitted.
     """
     graph = payload.get("graph")
     if not isinstance(graph, dict) or set(graph) != {"nodes", "edges"}:
@@ -175,6 +176,8 @@ def _validate_payload(payload: dict[str, Any]) -> None:
             endpoint = edge.get(endpoint_name)
             if not isinstance(endpoint, dict):
                 raise ExportError(f"edge payload is missing its {endpoint_name} endpoint")
+            if set(endpoint) - {"value", "match_by", "kind"}:
+                raise ExportError(f"edge {endpoint_name} endpoint has unsupported fields")
             value = endpoint.get("value")
             if not isinstance(value, str) or not value:
                 raise ExportError("edge endpoint must match by a non-empty identifier value")
@@ -182,6 +185,9 @@ def _validate_payload(payload: dict[str, Any]) -> None:
                 raise ExportError(f"edge endpoint {value!r} does not reference an exported node")
             if endpoint.get("match_by") != "id":
                 raise ExportError("edge endpoints must resolve by unique identifier")
+            endpoint_kind = endpoint.get("kind")
+            if endpoint_kind is not None:
+                _validate_kind(endpoint_kind, f"{endpoint_name} endpoint")
         kind = edge.get("kind")
         if not isinstance(kind, str) or not kind:
             raise ExportError("edge payload is missing its kind")

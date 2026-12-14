@@ -177,7 +177,9 @@ def test_type_changes_outside_schema_one_are_rejected_at_validation() -> None:
                 {"id": "U", "type": "user"},
                 {"id": "G", "type": "group"},
             ],
-            "relationships": [{"id": "R", "source_id": "U", "target_id": "G", "type": "admin_to"}],
+            "relationships": [
+                {"id": "R", "source_id": "U", "target_id": "G", "type": "unknown_relationship"}
+            ],
         }
     )
     assert not result.valid
@@ -264,6 +266,20 @@ def test_incomplete_after_snapshot_does_not_call_absence_a_removal() -> None:
     removed = [item for item in report["nodes"]["changes"] if item["id"] == "H"]
     assert removed[0]["status"] == "possibly_removed"
     assert any("declared incomplete" in item for item in report["compatibility"]["warnings"])
+
+
+def test_collection_coverage_changes_are_not_reported_as_deletions() -> None:
+    before = _dataset(metadata={**_meta("S1", complete=False), "categories": "groups,users"})
+    after = _dataset(metadata={**_meta("S2", complete=False), "categories": "users"})
+    report = _compare(before, after)
+    coverage = report["collection_coverage"]
+    assert coverage["before_categories"] == ["groups", "users"]
+    assert coverage["after_categories"] == ["users"]
+    assert coverage["no_longer_visible"] == ["groups"]
+    assert coverage["absence_means_deletion"] is False
+    assert any(
+        "not evidence of record deletion" in item for item in report["compatibility"]["warnings"]
+    )
 
 
 def test_candidate_path_and_finding_deltas_are_reported() -> None:

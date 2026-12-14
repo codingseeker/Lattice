@@ -1,0 +1,109 @@
+# JSON workspace and investigation lifecycle
+
+Lattice stores persistent lifecycle state as bounded JSON documents in the private
+workspace created by `lattice init`. The lifecycle layer is local and file based.
+SQLite, a service, a GUI, and network synchronization are not used.
+
+## Storage layout
+
+```text
+registry.json                  dataset and snapshot index (format 1)
+datasets/<directory>/          normalized dataset.json and collection.json
+investigations/<INV-ID>.json   persistent investigation records
+runs/<RUN-ID>.json             recorded analysis-run provenance
+investigations.json            analyst finding annotations (existing state)
+workspace.json                 legacy dataset directory index
+```
+
+`registry.json` is additive. When it is absent, Lattice derives it from the
+existing `workspace.json` dataset index so a workspace created before this layer
+keeps working without a migration step. Dataset (`DS-`), snapshot (`SNP-`),
+investigation (`INV-`), and analysis-run (`RUN-`) identifiers are allocated once
+and are not derived from mutable labels afterwards.
+
+## Datasets and snapshots
+
+The first import of a logical dataset creates its stable dataset identity. A later
+import with `--dataset NAME` adds a new snapshot rather than replacing earlier
+evidence; without `--dataset`, a new logical dataset is created and a numeric
+suffix is used when the directory name already exists.
+
+A logical dataset name or dataset identifier resolves to its latest registered
+snapshot. An exact snapshot identifier or snapshot directory selects that
+snapshot. Dataset names and identifiers take precedence when a name is ambiguous,
+so naming a dataset never silently selects an older snapshot directory.
+
+Each snapshot records its directory, acquisition time when supplied, canonical
+SHA-256 fingerprint of the normalized dataset, object and relationship counts,
+declared completeness when supplied, source manifest metadata, and limitations.
+The source identity is a SHA-256 digest; raw collection records are not persisted
+because they can contain secret-bearing attributes.
+
+## Investigations
+
+```bash
+lattice investigation create --title "Review" --dataset sample --by "Analyst"
+lattice investigation attach INV-... --snapshot SNP-...
+lattice investigation status INV-... --status active --note "Triage started"
+lattice investigation show INV-...
+lattice investigation add-run INV-... RUN-...
+```
+
+Supported statuses are `open`, `active`, and `closed`. Explicit transitions are
+`open -> active|closed`, `active -> open|closed`, and `closed -> open`. A
+transition that is not listed is rejected with exit status `2`. Setting the
+current status with a note records the note without adding a status transition.
+
+Creating an investigation with evidence records one `created` event; the initial
+dataset and snapshot associations are part of that event. A later explicit attach
+adds an `evidence_attached` event. Attaching the same dataset or snapshot again is
+idempotent. Notes and history are bounded, and status changes are appended rather
+than rewriting earlier entries.
+
+## Findings and analyst annotations
+
+Finding annotations remain in `investigations.json` and are keyed by the current
+evidence-derived finding identifier. Status transitions are `open`,
+`accepted-risk`, and `false-positive`; a suppressed finding must be reopened
+before it can be accepted as risk in a later decision. Annotation writes never
+modify the normalized dataset or collection evidence. Reports continue to include
+evidence regardless of analyst disposition.
+
+## Analysis-run provenance
+
+`lattice report --record-run` and `lattice investigate --record-run` persist a
+`runs/RUN-*.json` document containing the tool and report schema versions, the
+canonical input fingerprint, dataset and snapshot references when the input is a
+registered workspace dataset, the analysis configuration, rule versions, result
+summary, and the rendered result document. `lattice run list` and
+`lattice run show` read these records.
+
+Reproducibility is reported explicitly. It is claimed only when registered input
+metadata exists and the recorded fingerprint matches the stored snapshot. File
+inputs and fingerprint mismatches use the
+`not_claimed_inputs_or_versions_unavailable` status. Recording a run is immutable;
+there is no run editing command. An analysis-run document is bounded at 40 MiB so
+that the surrounding provenance metadata can accompany the existing 32 MiB report
+cap. Registry and investigation documents are bounded at 4 MiB each.
+
+## Integrity, recovery, and safety
+
+`lattice doctor` checks workspace directory and file permissions, workspace
+metadata, lifecycle JSON validity, dataset fingerprints, missing or unsafe data
+files, duplicate snapshot directories, orphan dataset directories, and dataset
+directories missing from either the lifecycle registry or the workspace index.
+Malformed lifecycle state is reported with exit status `2`; commands do not
+rewrite evidence to recover from it.
+
+New files are written atomically with mode `0600`; workspace directories use mode
+`0700`. Symlinked lifecycle files and unsafe directories are refused. Failed
+imports remove the new dataset directory and discard only the snapshot registered
+by that operation, restoring the prior registry and workspace index. This is
+best-effort multi-file rollback, not a cross-file transaction: a persistent write
+failure during rollback can leave a diagnostic state that `doctor` reports.
+
+Imported JSON and ZIP content is parsed and normalized only. Lattice does not
+execute imported data, follow archive paths outside the archive, or contact a
+directory, BloodHound instance, or other network service. The input contract and
+report schemas are unchanged by the lifecycle layer; existing JSON documents
+remain compatible.

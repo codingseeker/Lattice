@@ -27,11 +27,11 @@
     },
     {
       "id": "unsupported_type_rejected_at_input",
-      "rationale": "admin_to is not in schema 1.0. The input is rejected, so neither graph-path query is run and no relationship is silently normalized.",
+      "rationale": "unknown_relationship is not a supported schema 1.0 relationship type. The input is rejected, so neither graph-path query is run and no relationship is silently normalized.",
       "input": {
         "schema_version": "1.0",
         "objects": [{"id": "SYN-U", "type": "user"}, {"id": "SYN-G", "type": "group"}],
-        "relationships": [{"id": "SYN-RX", "source_id": "SYN-U", "target_id": "SYN-G", "type": "admin_to"}]
+        "relationships": [{"id": "SYN-RX", "source_id": "SYN-U", "target_id": "SYN-G", "type": "unknown_relationship"}]
       },
       "expected": {
         "validation": "invalid",
@@ -39,13 +39,13 @@
         "structural_paths": null,
         "membership_context_paths": null,
         "security_transition_status": "not_modeled",
-        "unknowns": ["The meaning of admin_to is unsupported; no path conclusion is made."],
+        "unknowns": ["The meaning of unknown_relationship is unsupported; no path conclusion is made."],
         "evidence_references": []
       }
     },
     {
       "id": "unsupported_normalized_edge_policy_filter",
-      "rationale": "This policy-level fixture bypasses the schema deliberately to show that structural mode can traverse a normalized unknown edge while membership-context mode excludes it. It does not authorize that edge as a security transition.",
+      "rationale": "This policy-level fixture bypasses the schema deliberately to show that structural mode can traverse a normalized computer edge while membership-context mode excludes it. The admin_to target is intentionally the wrong object type, and the edge is not treated as a security transition.",
       "graph": {
         "objects": [{"id": "SYN-U", "type": "user"}, {"id": "SYN-G", "type": "group"}],
         "relationships": [{"id": "SYN-RX", "source_id": "SYN-U", "target_id": "SYN-G", "type": "admin_to"}]
@@ -56,7 +56,7 @@
         "structural_paths": [{"objects": ["SYN-U", "SYN-G"], "relationships": ["SYN-RX"], "provenance_sources": [null]}],
         "membership_context_paths": [],
         "security_transition_status": "not_modeled",
-        "unknowns": ["admin_to is not an approved relationship type and has no reviewed transition rule."],
+        "unknowns": ["This admin_to edge has an invalid group target and is not evidence of administrative control over a computer."],
         "evidence_references": ["SYN-RX"]
       }
     },

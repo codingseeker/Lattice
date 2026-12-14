@@ -50,9 +50,24 @@ class ObjectType(StrEnum):
 
 
 class RelationshipType(StrEnum):
-    """Initial supported relationship records."""
+    """Observed membership, computer access/session, and selected SharpHound ACE records."""
 
     MEMBER_OF = "member_of"
+    GENERIC_ALL = "generic_all"
+    GENERIC_WRITE = "generic_write"
+    WRITE_DACL = "write_dacl"
+    WRITE_OWNER = "write_owner"
+    FORCE_CHANGE_PASSWORD = "force_change_password"  # noqa: S105
+    ALL_EXTENDED_RIGHTS = "all_extended_rights"
+    DCSYNC_GET_CHANGES = "dcsync_get_changes"
+    DCSYNC_GET_CHANGES_ALL = "dcsync_get_changes_all"
+    ADMIN_TO = "admin_to"
+    CAN_RDP = "can_rdp"
+    CAN_DCOM = "can_dcom"
+    CAN_PS_REMOTE = "can_ps_remote"
+    HAS_SESSION = "has_session"
+    ALLOWED_TO_DELEGATE = "allowed_to_delegate"
+    ALLOWED_TO_ACT = "allowed_to_act"
 
 
 MetadataKey = Annotated[
@@ -88,6 +103,7 @@ class DirectoryObject(StrictModel):
         ]
         | None
     ) = None
+    unconstrained_delegation: bool | None = None
 
 
 class Provenance(StrictModel):

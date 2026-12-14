@@ -11,8 +11,24 @@ from lattice import __version__
 from lattice.analysis import AnalysisMode, AnalysisPath, AnalysisResult
 from lattice.input import validate_value
 from lattice.models import DirectoryDataset
+from lattice.rules import (
+    PermissionEvidence,
+    RuleEvaluationError,
+    RuleEvidence,
+    evaluate_all_extended_rights_permissions,
+    evaluate_computer_relationships,
+    evaluate_dcsync_permissions,
+    evaluate_force_change_password_permissions,
+    evaluate_generic_all_permissions,
+    evaluate_generic_write_permissions,
+    evaluate_membership_transitions,
+    evaluate_unconstrained_delegation,
+    evaluate_unmodeled_observations,
+    evaluate_write_dacl_permissions,
+    evaluate_write_owner_permissions,
+)
 
-REPORT_SCHEMA_VERSION = "1.1"
+REPORT_SCHEMA_VERSION = "1.4"
 
 
 class FindingGenerationError(ValueError):
@@ -21,6 +37,10 @@ class FindingGenerationError(ValueError):
 
 class FindingCategory(StrEnum):
     MEMBERSHIP_PATH_REVIEW = "membership_path_review"
+    PRIVILEGED_GROUP_MEMBERSHIP = "privileged_group_membership"
+    ACL_PERMISSION_REVIEW = "acl_permission_review"
+    COMPUTER_RELATIONSHIP_REVIEW = "computer_relationship_review"
+    DELEGATION_REVIEW = "delegation_review"
 
 
 class Severity(StrEnum):
@@ -43,6 +63,7 @@ class ObjectEvidence(ReportModel):
     object_id: str
     object_type: str
     name: str | None = None
+    unconstrained_delegation: bool | None = None
 
 
 class RelationshipEvidence(ReportModel):
@@ -73,6 +94,8 @@ class RemediationRecommendation(ReportModel):
 
 class Finding(ReportModel):
     finding_id: str
+    rule_id: str
+    rule_version: str
     category: FindingCategory
     title: str
     explanation: str
@@ -315,6 +338,10 @@ def generate_findings(dataset: DirectoryDataset, result: AnalysisResult) -> list
     for path in result.paths:
         if not path.relationships:
             continue
+        if any(item.relationship_type != "member_of" for item in path.relationships):
+            # Observed ACL evidence is not a membership finding or an approved
+            # security transition until a corresponding versioned rule exists.
+            continue
         signature = tuple(sorted({item.relationship_type for item in path.relationships}))
         group_key = (path.source_id, path.target_id, path.mode.value, signature)
         evidence_key = tuple(item.relationship_id for item in path.relationships)
@@ -353,6 +380,8 @@ def generate_findings(dataset: DirectoryDataset, result: AnalysisResult) -> list
         findings.append(
             Finding(
                 finding_id=finding_id,
+                rule_id="LATTICE-REVIEW-MEMBERSHIP-PATH-001",
+                rule_version="1.0",
                 category=FindingCategory.MEMBERSHIP_PATH_REVIEW,
                 title="Membership relationship path requires context review",
                 explanation=(
@@ -426,7 +455,620 @@ def generate_findings(dataset: DirectoryDataset, result: AnalysisResult) -> list
                 ],
             )
         )
-    return findings
+    findings.extend(generate_privileged_findings(dataset))
+    findings.extend(generate_acl_permission_findings(dataset))
+    findings.extend(generate_computer_relationship_findings(dataset))
+    findings.extend(generate_unconstrained_delegation_findings(dataset))
+    return sorted(findings, key=lambda item: item.finding_id)
+
+
+def generate_generic_all_findings(dataset: DirectoryDataset) -> list[Finding]:
+    """Generate qualified review findings for explicitly imported GenericAll ACE records."""
+    return _generate_acl_permission_findings(dataset, evaluate_generic_all_permissions(dataset))
+
+
+def generate_acl_permission_findings(dataset: DirectoryDataset) -> list[Finding]:
+    """Generate findings for ACL permissions with an implemented versioned rule."""
+    evidence = (
+        *evaluate_generic_all_permissions(dataset),
+        *evaluate_generic_write_permissions(dataset),
+        *evaluate_force_change_password_permissions(dataset),
+        *evaluate_write_dacl_permissions(dataset),
+        *evaluate_write_owner_permissions(dataset),
+        *evaluate_all_extended_rights_permissions(dataset),
+        *evaluate_dcsync_permissions(dataset),
+    )
+    return _generate_acl_permission_findings(dataset, evidence)
+
+
+def generate_computer_relationship_findings(dataset: DirectoryDataset) -> list[Finding]:
+    """Generate qualified review findings for directly observed computer relationships."""
+    return _generate_acl_permission_findings(
+        dataset,
+        evaluate_computer_relationships(dataset),
+        category=FindingCategory.COMPUTER_RELATIONSHIP_REVIEW,
+    )
+
+
+def generate_unconstrained_delegation_findings(dataset: DirectoryDataset) -> list[Finding]:
+    """Create findings from explicit object-property evidence without inventing graph edges."""
+    objects = {item.id: item for item in dataset.objects}
+    findings: list[Finding] = []
+    for evidence in evaluate_unconstrained_delegation(dataset):
+        item = objects[evidence.object_id]
+        canonical = json.dumps(
+            {
+                "rule_id": evidence.rule.rule_id,
+                "rule_version": evidence.rule.version,
+                "object_id": item.id,
+                "property": evidence.property_name,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        findings.append(
+            Finding(
+                finding_id="LAT-" + hashlib.sha256(canonical).hexdigest()[:16],
+                rule_id=evidence.rule.rule_id,
+                rule_version=evidence.rule.version,
+                category=FindingCategory.DELEGATION_REVIEW,
+                title=evidence.rule.title,
+                explanation=evidence.rule.security_implication,
+                source_id=item.id,
+                target_id=item.id,
+                observed_objects=[
+                    ObjectEvidence(
+                        object_id=item.id,
+                        object_type=item.type.value,
+                        name=item.name,
+                        unconstrained_delegation=item.unconstrained_delegation,
+                    )
+                ],
+                supporting_paths=[],
+                relationship_type_signature=[evidence.property_name],
+                analysis_mode=AnalysisMode.SEMANTICS_AWARE,
+                assumptions=[
+                    "The imported object property explicitly reports unconstrained delegation=true."
+                ],
+                unverified_conditions=list(evidence.rule.prerequisites),
+                severity=Severity.UNASSESSED,
+                severity_rationale=(
+                    "Impact depends on account use, service activity, and current protections, "
+                    "which the collection does not establish."
+                ),
+                confidence=Confidence.LIMITED,
+                confidence_rationale=(
+                    "A typed true property is present in the collection; its freshness and "
+                    "directory interpretation remain unverified."
+                ),
+                priority=Priority.CONTEXT_REQUIRED,
+                priority_rationale=(
+                    "Confirm the setting, account use, and operational requirement before "
+                    "prioritizing remediation."
+                ),
+                recommendations=[
+                    RemediationRecommendation(
+                        action=(
+                            "Validate whether unconstrained delegation is required; if not, "
+                            "remove the delegation setting through an approved change."
+                        ),
+                        why=(
+                            "Unconstrained delegation can expose delegated authentication "
+                            "material under relevant logon conditions."
+                        ),
+                        inspect_before_change=(
+                            "Check current account flags, service dependencies, account scope, "
+                            "and compensating protections with the service owner."
+                        ),
+                        verification=(
+                            "Verify the approved directory change and collect a fresh export "
+                            "to confirm the property value."
+                        ),
+                        operational_risks=(
+                            "Changing delegation can disrupt services that depend on Kerberos "
+                            "delegation; confirm dependencies first."
+                        ),
+                    )
+                ],
+                limitations=list(evidence.rule.limitations),
+            )
+        )
+    return sorted(findings, key=lambda item: item.finding_id)
+
+
+def _generate_acl_permission_findings(
+    dataset: DirectoryDataset,
+    evidence_items: tuple[PermissionEvidence, ...],
+    *,
+    category: FindingCategory = FindingCategory.ACL_PERMISSION_REVIEW,
+) -> list[Finding]:
+    """Create qualified review findings from typed permission evidence."""
+    objects = {item.id: item for item in dataset.objects}
+    relationships = {item.id: item for item in dataset.relationships}
+    findings: list[Finding] = []
+    for evidence in evidence_items:
+        edges = [relationships[relationship_id] for relationship_id in evidence.relationship_ids]
+        source, target = objects[evidence.source_id], objects[evidence.target_id]
+        canonical = json.dumps(
+            {
+                "rule_id": evidence.rule.rule_id,
+                "rule_version": evidence.rule.version,
+                "relationship_ids": evidence.relationship_ids,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        paths = [
+            PathEvidence(
+                source_id=source.id,
+                target_id=target.id,
+                object_ids=[source.id, target.id],
+                relationships=[
+                    RelationshipEvidence(
+                        relationship_id=edge.id,
+                        source_id=edge.source_id,
+                        target_id=edge.target_id,
+                        relationship_type=edge.type.value,
+                        provenance=(
+                            edge.provenance.model_dump(mode="json", exclude_none=True)
+                            if edge.provenance
+                            else None
+                        ),
+                    )
+                ],
+                length=1,
+                mode=AnalysisMode.STRUCTURAL,
+                assumptions=[
+                    (
+                        f"The edge records an imported SharpHound {edge.type.value} ACE; "
+                        "effective access has not been evaluated."
+                        if category is FindingCategory.ACL_PERMISSION_REVIEW
+                        else f"The edge records an imported SharpHound {edge.type.value} "
+                        "observation; current applicability has not been verified."
+                    )
+                ],
+            )
+            for edge in edges
+        ]
+        assumptions = [
+            f"Observed relationship {item.relationship_id} records {item.relationship_type}; "
+            "effective access has not been evaluated."
+            for path in paths
+            for item in path.relationships
+        ]
+        findings.append(
+            Finding(
+                finding_id="LAT-" + hashlib.sha256(canonical).hexdigest()[:16],
+                rule_id=evidence.rule.rule_id,
+                rule_version=evidence.rule.version,
+                category=category,
+                title=evidence.rule.title,
+                explanation=evidence.rule.security_implication,
+                source_id=source.id,
+                target_id=target.id,
+                observed_objects=[
+                    ObjectEvidence(
+                        object_id=source.id, object_type=source.type.value, name=source.name
+                    ),
+                    ObjectEvidence(
+                        object_id=target.id, object_type=target.type.value, name=target.name
+                    ),
+                ],
+                supporting_paths=paths,
+                relationship_type_signature=sorted({edge.type.value for edge in edges}),
+                analysis_mode=AnalysisMode.STRUCTURAL,
+                assumptions=assumptions,
+                unverified_conditions=list(evidence.rule.prerequisites),
+                severity=Severity.UNASSESSED,
+                severity_rationale=(
+                    "The impact depends on current access or session context, which the imported "
+                    "relationship does not establish."
+                    if category is FindingCategory.COMPUTER_RELATIONSHIP_REVIEW
+                    else "The impact depends on the target object and effective access-check "
+                    "result, which are not established by the imported ACE record."
+                ),
+                confidence=Confidence.LIMITED,
+                confidence_rationale=(
+                    f"A typed {evidence.rule.relationship_type} relationship is present, but "
+                    "its current applicability and effective result are unverified."
+                ),
+                priority=Priority.CONTEXT_REQUIRED,
+                priority_rationale=(
+                    "Validate the ACE and affected object's business context before assigning "
+                    "urgency."
+                ),
+                recommendations=[
+                    _computer_relationship_recommendation(evidence.rule.relationship_type)
+                    if category is FindingCategory.COMPUTER_RELATIONSHIP_REVIEW
+                    else _acl_recommendation(evidence.rule.relationship_type)
+                ],
+                limitations=list(evidence.rule.limitations),
+            )
+        )
+    return sorted(findings, key=lambda item: item.finding_id)
+
+
+def _computer_relationship_recommendation(relationship_type: str) -> RemediationRecommendation:
+    if relationship_type == "has_session":
+        return RemediationRecommendation(
+            action=(
+                "Verify whether the reported session is current and review the computer's "
+                "protections."
+            ),
+            why=(
+                "A reported session can help prioritize exposure review, but the collection does "
+                "not show that credentials or processes are accessible."
+            ),
+            inspect_before_change=(
+                "Verify observation time, logon type, session state, endpoint protections, and "
+                "whether the account is privileged."
+            ),
+            verification=(
+                "Confirm session status through an authorized endpoint or directory review and "
+                "collect a fresh dataset."
+            ),
+            operational_risks=(
+                "Do not terminate sessions or disable accounts solely from a stale offline record."
+            ),
+        )
+    if relationship_type == "allowed_to_delegate":
+        return RemediationRecommendation(
+            action=(
+                "Verify the constrained-delegation target and narrow the configuration only "
+                "through an approved process."
+            ),
+            why=(
+                "The observed edge may describe delegation to a service on the target; it does "
+                "not prove ticket issuance or the exact service scope."
+            ),
+            inspect_before_change=(
+                "Verify msDS-AllowedToDelegateTo, the resolved SPN, protocol transition, account "
+                "state, and service ownership."
+            ),
+            verification=(
+                "After an approved change, collect a fresh export and review the delegation "
+                "configuration with the service owner."
+            ),
+            operational_risks=(
+                "Changing delegation can interrupt applications that depend on Kerberos SSO; "
+                "confirm service dependencies first."
+            ),
+        )
+    if relationship_type == "allowed_to_act":
+        return RemediationRecommendation(
+            action=(
+                "Verify the target's resource-based delegation descriptor and remove entries "
+                "only through an approved process."
+            ),
+            why=(
+                "A current effective descriptor may allow the principal to act on behalf of "
+                "users to the target service."
+            ),
+            inspect_before_change=(
+                "Verify msDS-AllowedToActOnBehalfOfOtherIdentity, the exact principal SID, ACE "
+                "type, and descriptor inheritance or protection."
+            ),
+            verification=(
+                "After an approved change, collect a fresh export and review the target "
+                "delegation descriptor with its owner."
+            ),
+            operational_risks=(
+                "Changing resource-based delegation may disrupt services that rely on delegated "
+                "authentication; confirm dependencies first."
+            ),
+        )
+    names = {
+        "admin_to": "local Administrators",
+        "can_rdp": "Remote Desktop Users",
+        "can_dcom": "Distributed COM Users",
+        "can_ps_remote": "remote management",
+        "allowed_to_delegate": "constrained delegation",
+        "allowed_to_act": "resource-based delegation",
+    }
+    group = names.get(relationship_type, "computer access")
+    return RemediationRecommendation(
+        action=(
+            f"Verify reported {group} membership and adjust it only through an approved process."
+        ),
+        why=(
+            "The relationship may permit local or remote operations when current and applicable; "
+            "it does not prove a usable access path."
+        ),
+        inspect_before_change=(
+            "Verify current local group membership, nested membership resolution, local policy, "
+            "service configuration, and the principal's effective token."
+        ),
+        verification=(
+            "After an approved change, collect fresh computer relationship data and verify the "
+            "intended access through an authorized review."
+        ),
+        operational_risks=(
+            "Changing local group membership can disrupt administration or support workflows; "
+            "confirm the owner and dependencies first."
+        ),
+    )
+
+
+def _acl_recommendation(relationship_type: str) -> RemediationRecommendation:
+    if relationship_type == "force_change_password":
+        return RemediationRecommendation(
+            action="Review this password-reset ACE and change it only through an approved process.",
+            why=(
+                "If applicable, the right permits a reset of the target account's password; the "
+                "collection alone does not prove that the ACE is effective."
+            ),
+            inspect_before_change=(
+                "Verify the current DACL, control-access-right GUID, ACE type, inheritance, deny "
+                "entries, and principal's effective token."
+            ),
+            verification=(
+                "After an approved change, collect a fresh export and validate access using an "
+                "authorized directory review."
+            ),
+            operational_risks=(
+                "Password resets can interrupt user access or dependent services; coordinate with "
+                "the account owner and service teams."
+            ),
+        )
+    if relationship_type == "write_dacl":
+        return RemediationRecommendation(
+            action=(
+                "Review this DACL modification ACE and change it only through an approved process."
+            ),
+            why=(
+                "If effective, this right permits changing the target DACL and may allow further "
+                "delegation; no subsequent change is established by this record."
+            ),
+            inspect_before_change=(
+                "Verify the current DACL, ACE type, object-specific scope, inheritance, deny "
+                "entries, and principal's effective token."
+            ),
+            verification=(
+                "After an approved change, collect a fresh export and review the target DACL and "
+                "delegated access."
+            ),
+            operational_risks=(
+                "Changing DACL entries can remove required administration or interrupt dependent "
+                "services; confirm ownership and dependencies first."
+            ),
+        )
+    if relationship_type == "write_owner":
+        return RemediationRecommendation(
+            action=(
+                "Review this ownership-change ACE and change it only through an approved process."
+            ),
+            why=(
+                "If effective, this right permits changing the target owner; the collection does "
+                "not establish the permitted owner change or resulting access."
+            ),
+            inspect_before_change=(
+                "Verify the current security descriptor, ACE type, inheritance, deny entries, "
+                "and principal's effective token."
+            ),
+            verification=(
+                "After an approved change, collect a fresh export and review the owner and "
+                "resulting access using an authorized directory review."
+            ),
+            operational_risks=(
+                "Changing ownership can affect delegated control and administration; confirm "
+                "the object's owner and dependencies first."
+            ),
+        )
+    if relationship_type == "all_extended_rights":
+        return RemediationRecommendation(
+            action=(
+                "Review this control-access ACE and narrow it only through an approved process."
+            ),
+            why=(
+                "AllExtendedRights may include consequential control-access rights, but this "
+                "record does not identify which are effective."
+            ),
+            inspect_before_change=(
+                "Verify the specific object and extended-right GUIDs, ACE type, inheritance, deny "
+                "entries, and principal's effective token."
+            ),
+            verification=(
+                "After an approved change, collect a fresh export and validate each intended "
+                "control-access right through an authorized directory review."
+            ),
+            operational_risks=(
+                "Narrowing control-access rights can disrupt delegated workflows; confirm the "
+                "owner and required operations first."
+            ),
+        )
+    if relationship_type == "dcsync_replication_rights":
+        return RemediationRecommendation(
+            action=(
+                "Review the paired directory replication ACEs and narrow them only through an "
+                "approved process."
+            ),
+            why=(
+                "If both rights are effective on the domain naming context, they may permit "
+                "replication operations; the imported records do not prove effective access."
+            ),
+            inspect_before_change=(
+                "Verify both control-access GUIDs, the domain naming context, ACE type, "
+                "inheritance, deny entries, and the principal's effective token."
+            ),
+            verification=(
+                "After an approved change, collect a fresh export and validate both rights through "
+                "an authorized directory review."
+            ),
+            operational_risks=(
+                "Removing replication rights from service principals can disrupt directory "
+                "synchronization; verify ownership and dependencies first."
+            ),
+        )
+    if relationship_type == "generic_write":
+        return RemediationRecommendation(
+            action="Review this property-write ACE and change it only through an approved process.",
+            why=(
+                "If applicable, GenericWrite can permit property or validated writes; this record "
+                "does not identify the effective writable attributes."
+            ),
+            inspect_before_change=(
+                "Verify the current DACL, object-specific and property-set scope, validated-write "
+                "semantics, inheritance, deny entries, and principal's effective token."
+            ),
+            verification=(
+                "After an approved change, collect a fresh export and verify the intended property "
+                "writes through an authorized directory review."
+            ),
+            operational_risks=(
+                "Removing property-write access can interrupt delegated administration or "
+                "dependent workflows; confirm ownership first."
+            ),
+        )
+    return RemediationRecommendation(
+        action="Review the current ACE and remove it only through an approved change.",
+        why=(
+            "An applicable allow ACE can grant broad rights over the target object; this import "
+            "alone does not establish that it does."
+        ),
+        inspect_before_change=(
+            "Check the authoritative DACL, ACE type, object-specific restrictions, inheritance, "
+            "deny entries, principal token, and object owner."
+        ),
+        verification=(
+            "After an approved change, collect a fresh directory export and verify the ACE and "
+            "intended access using an authorized access review."
+        ),
+        operational_risks=(
+            "Removing broad rights can break delegated administration or dependent services; "
+            "confirm ownership and dependencies first."
+        ),
+    )
+
+
+def generate_privileged_findings(dataset: DirectoryDataset) -> list[Finding]:
+    """Generate findings for observed direct or nested privileged-group membership paths."""
+    relationship_by_id = {item.id: item for item in dataset.relationships}
+    findings: list[Finding] = []
+    try:
+        transitions = evaluate_membership_transitions(dataset)
+    except RuleEvaluationError as exc:
+        raise FindingGenerationError("privileged membership analysis was truncated") from exc
+    for evidence in transitions:
+        relationships = [relationship_by_id[item] for item in evidence.relationship_ids]
+        finding = _privileged_group_finding(dataset, evidence, relationships)
+        findings.append(finding)
+    return sorted(findings, key=lambda item: item.finding_id)
+
+
+def _privileged_group_finding(
+    dataset: DirectoryDataset,
+    evidence: RuleEvidence,
+    relationships: list[Any],
+) -> Finding:
+    """Create a deterministic, explicitly qualified finding for one observed transition."""
+    objects = {item.id: item for item in dataset.objects}
+    member, group = objects[evidence.source_id], objects[evidence.target_id]
+    canonical = json.dumps(
+        {
+            "rule_id": evidence.rule.rule_id,
+            "rule_version": evidence.rule.version,
+            "relationship_ids": evidence.relationship_ids,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    path_assumptions = [
+        (
+            "Every edge in this path is an observed direct membership record; nested membership "
+            "is potential effective membership only."
+            if len(relationships) > 1
+            else "This edge is an observed direct membership record."
+        ),
+        *evidence.rule.prerequisites,
+    ]
+    edges = [
+        RelationshipEvidence(
+            relationship_id=relationship.id,
+            source_id=relationship.source_id,
+            target_id=relationship.target_id,
+            relationship_type=relationship.type.value,
+            provenance=(
+                relationship.provenance.model_dump(mode="json", exclude_none=True)
+                if relationship.provenance
+                else None
+            ),
+        )
+        for relationship in relationships
+    ]
+    path = PathEvidence(
+        source_id=member.id,
+        target_id=group.id,
+        object_ids=[member.id, *(edge.target_id for edge in edges)],
+        relationships=edges,
+        length=len(edges),
+        mode=AnalysisMode.SEMANTICS_AWARE,
+        assumptions=path_assumptions,
+    )
+    return Finding(
+        finding_id="LAT-" + hashlib.sha256(canonical).hexdigest()[:16],
+        rule_id=evidence.rule.rule_id,
+        rule_version=evidence.rule.version,
+        category=FindingCategory.PRIVILEGED_GROUP_MEMBERSHIP,
+        title=(
+            f"{'Direct' if len(edges) == 1 else 'Nested'} membership in {evidence.privilege_group}"
+        ),
+        explanation=(
+            f"The input contains {'a direct' if len(edges) == 1 else 'a nested'} member_of "
+            f"membership path to a group whose SID matches the well-known "
+            f"{evidence.privilege_group} group. This is evidence of potential "
+            "administrative group membership, not proof that the account can obtain an active "
+            "token or that the relationship is current."
+        ),
+        source_id=member.id,
+        target_id=group.id,
+        observed_objects=[
+            ObjectEvidence(object_id=member.id, object_type=member.type.value, name=member.name),
+            ObjectEvidence(object_id=group.id, object_type=group.type.value, name=group.name),
+        ],
+        supporting_paths=[path],
+        relationship_type_signature=[evidence.rule.relationship_type],
+        analysis_mode=AnalysisMode.SEMANTICS_AWARE,
+        assumptions=path_assumptions,
+        unverified_conditions=list(evidence.rule.prerequisites),
+        severity=Severity.UNASSESSED,
+        severity_rationale=(
+            "The group is a well-known administrative group, but current membership and account "
+            "state are not verified from the offline collection."
+        ),
+        confidence=Confidence.LIMITED,
+        confidence_rationale=(
+            "The input contains an exact relationship and recognized group SID; collection "
+            "freshness and effective token state remain unknown."
+        ),
+        priority=Priority.CONTEXT_REQUIRED,
+        priority_rationale=(
+            "Validate the observed membership and its operational context before remediation."
+        ),
+        recommendations=[
+            RemediationRecommendation(
+                action=(
+                    "Validate every current membership edge in the path and its owner; change it "
+                    "only through "
+                    "an approved change."
+                ),
+                why=(
+                    "Membership in this well-known group can confer administrative authority "
+                    "when active."
+                ),
+                inspect_before_change=(
+                    "Check the authoritative group membership, account state, provenance, and "
+                    "business owner."
+                ),
+                verification=(
+                    "Obtain a fresh collection after any approved change and rerun the rule."
+                ),
+                operational_risks=(
+                    "Removing membership can disrupt administration or dependent services."
+                ),
+            )
+        ],
+        limitations=list(evidence.rule.limitations),
+    )
 
 
 def build_report(
@@ -455,6 +1097,12 @@ def build_report(
         warnings.append(
             f"Excluded relationship {exclusion.relationship_id} "
             f"({exclusion.relationship_type}): {exclusion.reason}."
+        )
+    for observation in evaluate_unmodeled_observations(dataset):
+        warnings.append(
+            f"Observed relationship {observation.relationship_id} "
+            f"({observation.relationship_type}) is outside implemented rule scope: "
+            f"{observation.reason}."
         )
     warnings = sorted(set(warnings))
     categories = {item.value: sum(f.category is item for f in findings) for item in FindingCategory}

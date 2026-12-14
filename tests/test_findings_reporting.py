@@ -1,5 +1,6 @@
 """Tests for deterministic findings and human/JSON reports."""
 
+import importlib.util
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -23,6 +24,12 @@ from lattice.input import parse_file, validate_value
 from lattice.reporting import (
     ReportSizeError,
     ReportWriteError,
+    pseudonymize_report,
+    render_csv_report,
+    render_html_report,
+    render_markdown_report,
+    render_pdf_report,
+    render_svg_report,
     render_terminal_report,
     serialize_json_report,
     write_report_content,
@@ -100,6 +107,158 @@ def test_finding_id_and_json_are_deterministic() -> None:
     assert serialize_json_report(first) == serialize_json_report(second)
     reparsed = type(first).model_validate_json(serialize_json_report(first))
     assert reparsed == first
+
+
+def test_markdown_html_and_csv_render_saved_report_safely() -> None:
+    dataset = _dataset()
+    report = build_report(dataset, _result(dataset))
+    finding = report.findings[0].model_copy(
+        update={"title": '  =HYPERLINK("https://unsafe.invalid") <script>alert(1)</script> \u202e'}
+    )
+    tainted = report.model_copy(update={"findings": [finding]})
+    markdown = render_markdown_report(tainted)
+    html = render_html_report(tainted)
+    csv_text = render_csv_report(tainted)
+    svg = render_svg_report(tainted)
+    assert "=HYPERLINK" in markdown
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+    assert "<script>alert(1)</script>" not in html
+    assert "\u202e" not in html and "\\u202e" in html
+    assert "\u202e" not in markdown and "\\u202e" in markdown
+    assert "\u202e" not in csv_text and "\\u202e" in csv_text
+    assert "'  =HYPERLINK" in csv_text
+    assert "<script>" not in svg
+    assert "&lt;script&gt;" in svg
+    assert "\u202e" not in svg and "\\u202e" in svg
+    assert render_markdown_report(report) == render_markdown_report(report)
+
+
+def test_report_cli_renders_html_markdown_and_csv(tmp_path: Path) -> None:
+    output_paths = {kind: tmp_path / f"report.{kind}" for kind in ("html", "md", "csv")}
+    for kind, output_path in output_paths.items():
+        result = CliRunner().invoke(
+            app,
+            [
+                "report",
+                str(FIXTURE),
+                "--source",
+                "SYN-USER-001",
+                "--target",
+                "SYN-GROUP-001",
+                "--format",
+                kind,
+                "--output",
+                str(output_path),
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert output_path.is_file()
+    assert output_paths["html"].read_text().startswith("<!doctype html>")
+    assert "# Lattice Offline Analysis Report" in output_paths["md"].read_text()
+    assert "finding_id,category,title" in output_paths["csv"].read_text()
+
+
+def test_report_cli_defaults_to_self_contained_html() -> None:
+    result = CliRunner().invoke(
+        app,
+        [
+            "report",
+            str(FIXTURE),
+            "--source",
+            "SYN-USER-001",
+            "--target",
+            "SYN-GROUP-001",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert result.stdout.startswith("<!doctype html>")
+
+
+def test_report_cli_pseudonymizes_consistently_by_default() -> None:
+    result = CliRunner().invoke(
+        app,
+        [
+            "report",
+            str(FIXTURE),
+            "--source",
+            "SYN-USER-001",
+            "--target",
+            "SYN-GROUP-001",
+            "--format",
+            "json",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert "SYN-USER-001" not in result.stdout
+    assert "SYN-GROUP-001" not in result.stdout
+    path = payload["findings"][0]["supporting_paths"][0]
+    assert path["object_ids"][0] == payload["analysis"]["source_id"]
+    assert path["object_ids"][-1] == payload["analysis"]["target_ids"][0]
+    assert all(item["name"] is None for item in payload["findings"][0]["observed_objects"])
+
+
+def test_pseudonymization_is_stable_for_repeated_ids_with_same_salt() -> None:
+    dataset = _dataset()
+    report = build_report(dataset, _result(dataset))
+    finding = report.findings[0]
+    path = finding.supporting_paths[0]
+    edge = path.relationships[0].model_copy(
+        update={"provenance": {"source_record_id": "LOCAL-RECORD", "source": "/private/path"}}
+    )
+    finding = finding.model_copy(
+        update={"supporting_paths": [path.model_copy(update={"relationships": [edge]})]}
+    )
+    report = report.model_copy(update={"findings": [finding]})
+    first = pseudonymize_report(report, salt=b"synthetic-salt")
+    second = pseudonymize_report(report, salt=b"synthetic-salt")
+    assert first == second
+    assert first.analysis.source_id == first.findings[0].source_id
+    serialized = serialize_json_report(first)
+    assert "LOCAL-RECORD" not in serialized
+    assert "/private/path" not in serialized
+
+
+def test_pdf_renderer_is_local_optional_and_published_as_bytes(tmp_path: Path) -> None:
+    dataset = _dataset()
+    report = build_report(dataset, _result(dataset))
+    destination = tmp_path / "report.pdf"
+    if importlib.util.find_spec("reportlab") is None:
+        with pytest.raises(RuntimeError, match="install.*reports"):
+            render_pdf_report(report)
+        return
+    content = render_pdf_report(report)
+    assert content.startswith(b"%PDF-")
+    write_report_content(content, destination)
+    assert destination.read_bytes().startswith(b"%PDF-")
+
+
+def test_report_cli_writes_multiple_formats_to_private_directory(tmp_path: Path) -> None:
+    destination = tmp_path / "assessment"
+    result = CliRunner().invoke(
+        app,
+        [
+            "report",
+            str(FIXTURE),
+            "--source",
+            "SYN-USER-001",
+            "--target",
+            "SYN-GROUP-001",
+            "--format",
+            "html,md,json,csv,svg",
+            "--output",
+            str(destination),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert {path.name for path in destination.iterdir()} == {
+        "report.html",
+        "report.md",
+        "report.json",
+        "report.csv",
+        "report.svg",
+    }
+    assert destination.stat().st_mode & 0o777 == 0o700
 
 
 def test_severity_confidence_and_priority_are_independent_and_qualified() -> None:
@@ -280,7 +439,7 @@ def test_json_report_schema_version_summary_and_provenance() -> None:
     assert dataset is not None
     result = _result(dataset, source="SYN-USER-001", target="SYN-GROUP-001")
     payload = json.loads(serialize_json_report(build_report(dataset, result)))
-    assert payload["report_schema_version"] == "1.1"
+    assert payload["report_schema_version"] == "1.4"
     assert "returned_paths" in payload["analysis"]
     assert "known_omitted_candidates" in payload["analysis"]
     assert payload["summary"]["finding_count"] == 1
@@ -394,7 +553,9 @@ def test_input_validator_still_rejects_unsupported_relationships() -> None:
         {
             "schema_version": "1.0",
             "objects": [{"id": "S", "type": "user"}, {"id": "T", "type": "group"}],
-            "relationships": [{"id": "R", "source_id": "S", "target_id": "T", "type": "admin_to"}],
+            "relationships": [
+                {"id": "R", "source_id": "S", "target_id": "T", "type": "unknown_relationship"}
+            ],
         }
     )
     assert not result.valid
