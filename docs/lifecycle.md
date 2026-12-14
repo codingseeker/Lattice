@@ -49,6 +49,7 @@ lattice investigation show INV-...
 lattice investigation add-run INV-... RUN-...
 lattice compare SNP-... SNP-... --source S-1-... --target S-1-... --investigation INV-...
 lattice investigation export INV-... --output bundle.json
+lattice investigation verify-bundle bundle.json [--workspace]
 ```
 
 Supported statuses are `open`, `active`, and `closed`. Explicit transitions are
@@ -75,6 +76,13 @@ comparison metadata without copying raw snapshot contents), `derived_findings`
 explicit truncation and omissions), and `analyst_annotations` (finding
 annotations and investigation notes, never altering evidence or derived
 findings).
+
+`lattice investigation verify-bundle BUNDLE_PATH [--workspace]` performs
+strictly read-only, bounded verification of an exported bundle against the 32 MiB
+limit, schema version, required sections, non-finite number rejection, and
+internal cross-reference integrity; `--workspace` additionally verifies that
+referenced snapshot SHA-256 fingerprints still match `registry.json` without
+modifying workspace state.
 
 ## Findings and analyst annotations
 

@@ -15,7 +15,12 @@ import typer
 
 from lattice import __version__
 from lattice.analysis import AnalysisError, AnalysisMode, analyze_paths
-from lattice.bundle import BundleError, build_investigation_bundle, serialize_bundle
+from lattice.bundle import (
+    BundleError,
+    build_investigation_bundle,
+    serialize_bundle,
+    verify_investigation_bundle,
+)
 from lattice.casework import CaseworkError, annotate_finding, read_casework
 from lattice.cli_json import (
     analysis_document,
@@ -889,6 +894,37 @@ def investigation_export(
         )
         return
     typer.echo(_escape_terminal_text(f"Wrote investigation bundle to {written}"))
+
+
+@investigation_app.command("verify-bundle")
+def investigation_verify_bundle(
+    bundle_path: str,
+    workspace: bool = typer.Option(
+        False,
+        "--workspace",
+        help="Verify referenced snapshot fingerprints against the active workspace registry.json.",
+    ),
+) -> None:
+    """Verify an exported investigation bundle offline without modifying workspace state."""
+    try:
+        root = workspace_path() if workspace else None
+        summary = verify_investigation_bundle(bundle_path, workspace_root=root)
+    except (BundleError, LifecycleError, WorkspaceError, OSError) as exc:
+        typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    if _json_requested():
+        _emit_json({"command": "investigation_verify_bundle", **summary})
+        return
+    suffix = "; workspace fingerprints verified." if summary["workspace_verified"] else "."
+    typer.echo(
+        _escape_terminal_text(
+            f"Verified investigation bundle {summary['investigation_id']} "
+            f"(schema {summary['bundle_schema_version']}, "
+            f"{summary['snapshot_count']} snapshot(s), "
+            f"{summary['finding_count']} derived finding(s), "
+            f"{summary['annotation_count']} annotation(s)){suffix}"
+        )
+    )
 
 
 @run_app.command("list")

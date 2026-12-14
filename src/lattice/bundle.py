@@ -14,6 +14,7 @@ does not invent confidence, severity, or exploitability.
 from __future__ import annotations
 
 import json
+import re
 import stat
 from pathlib import Path
 from typing import Any, cast
@@ -28,11 +29,14 @@ from lattice.findings import (
 )
 from lattice.input import parse_file
 from lattice.lifecycle import (
+    ENTITY_ID_PATTERN,
+    INVESTIGATION_STATUSES,
     _dataset_fingerprint,
     dataset_directory,
     get_dataset,
     get_snapshot,
     read_investigation,
+    read_registry,
     read_run,
 )
 from lattice.reporting import MAX_REPORT_BYTES, ReportSizeError
@@ -369,3 +373,498 @@ def serialize_bundle(bundle: dict[str, Any]) -> str:
     if len(content.encode("utf-8")) > MAX_REPORT_BYTES:
         raise ReportSizeError(f"investigation bundle exceeds the {MAX_REPORT_BYTES}-byte limit")
     return content
+
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _reject_nonfinite(constant: str) -> Any:
+    raise BundleError(f"bundle contains non-finite JSON constant: {constant}")
+
+
+def _require_dict(value: object, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise BundleError(f"{label} must be a JSON object")
+    return cast(dict[str, Any], value)
+
+
+def _require_str(value: object, label: str, *, non_empty: bool = True) -> str:
+    if not isinstance(value, str) or (non_empty and not value.strip()):
+        raise BundleError(f"{label} must be a non-empty string")
+    return value
+
+
+def _require_entity_id(value: object, prefix: str, label: str) -> str:
+    text = _require_str(value, label)
+    if not ENTITY_ID_PATTERN.fullmatch(text) or not text.startswith(f"{prefix}-"):
+        raise BundleError(f"{label} is not a valid {prefix}-* identifier")
+    return text
+
+
+def _require_hex64(value: object, label: str) -> str:
+    text = _require_str(value, label)
+    if not _HEX64.fullmatch(text):
+        raise BundleError(f"{label} must be a 64-character lowercase SHA-256 hex digest")
+    return text
+
+
+def _require_int(value: object, label: str, *, minimum: int = 0) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+        raise BundleError(f"{label} must be an integer >= {minimum}")
+    return value
+
+
+def _require_str_list(value: object, label: str, *, non_empty: bool = False) -> list[str]:
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise BundleError(f"{label} must be a list of strings")
+    if non_empty and not value:
+        raise BundleError(f"{label} must not be empty")
+    return cast(list[str], value)
+
+
+def _load_bounded_bundle_json(bundle_path: Path) -> dict[str, Any]:
+    try:
+        info = bundle_path.lstat()
+    except OSError as exc:
+        raise BundleError(f"bundle path cannot be accessed: {bundle_path}") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise BundleError("bundle path must be a regular file, not a symbolic link or directory")
+    if info.st_size <= 0:
+        raise BundleError("bundle file is empty")
+    if info.st_size > MAX_REPORT_BYTES:
+        raise BundleError(f"bundle exceeds the {MAX_REPORT_BYTES}-byte limit")
+    try:
+        with bundle_path.open("rb") as stream:
+            raw = stream.read(MAX_REPORT_BYTES + 1)
+    except OSError as exc:
+        raise BundleError(f"bundle file cannot be read: {exc}") from exc
+    if len(raw) > MAX_REPORT_BYTES:
+        raise BundleError(f"bundle exceeds the {MAX_REPORT_BYTES}-byte limit")
+    try:
+        text = raw.decode("utf-8")
+        parsed = json.loads(text, parse_constant=_reject_nonfinite)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BundleError(f"bundle is not valid UTF-8 JSON: {exc}") from exc
+    return _require_dict(parsed, "bundle root")
+
+
+def _validate_bundle_investigation(value: object) -> dict[str, Any]:
+    record = _require_dict(value, "investigation")
+    _require_entity_id(record.get("investigation_id"), "INV", "investigation.investigation_id")
+    _require_str(record.get("title"), "investigation.title")
+    status = _require_str(record.get("status"), "investigation.status")
+    if status not in INVESTIGATION_STATUSES:
+        raise BundleError("investigation.status is invalid")
+    _require_str(record.get("created_at"), "investigation.created_at")
+    _require_str(record.get("updated_at"), "investigation.updated_at")
+    created_by = record.get("created_by")
+    if created_by is not None and not isinstance(created_by, str):
+        raise BundleError("investigation.created_by must be a string or null")
+    for key, prefix in (
+        ("dataset_ids", "DS"),
+        ("snapshot_ids", "SNP"),
+        ("run_ids", "RUN"),
+        ("comparison_run_ids", "RUN"),
+    ):
+        for item in _require_str_list(record.get(key), f"investigation.{key}"):
+            _require_entity_id(item, prefix, f"investigation.{key} entry")
+    return record
+
+
+def _validate_bundle_evidence(
+    value: object,
+    investigation: dict[str, Any],
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, str],
+]:
+    evidence = _require_dict(value, "evidence_references")
+    _require_str(evidence.get("description"), "evidence_references.description")
+    omissions = _require_str_list(evidence.get("omissions"), "evidence_references.omissions")
+
+    raw_datasets = evidence.get("datasets")
+    raw_snapshots = evidence.get("snapshots")
+    raw_runs = evidence.get("runs")
+    raw_comparisons = evidence.get("comparisons")
+    for field_name, raw_list, maximum in (
+        ("datasets", raw_datasets, MAX_BUNDLE_SNAPSHOTS),
+        ("snapshots", raw_snapshots, MAX_BUNDLE_SNAPSHOTS),
+        ("runs", raw_runs, MAX_BUNDLE_RUNS),
+        ("comparisons", raw_comparisons, MAX_BUNDLE_RUNS),
+    ):
+        if not isinstance(raw_list, list):
+            raise BundleError(f"evidence_references.{field_name} must be a list")
+        if len(raw_list) > maximum:
+            raise BundleError(
+                f"evidence_references.{field_name} exceeds the {maximum}-entry bundle limit"
+            )
+
+    datasets: list[dict[str, Any]] = []
+    dataset_ids: set[str] = set()
+    for item in cast(list[object], raw_datasets):
+        entry = _require_dict(item, "evidence_references.datasets[]")
+        dataset_id = _require_entity_id(entry.get("dataset_id"), "DS", "dataset.dataset_id")
+        if dataset_id in dataset_ids:
+            raise BundleError(f"duplicate dataset reference {dataset_id}")
+        dataset_ids.add(dataset_id)
+        _require_str(entry.get("name"), "dataset.name")
+        _require_str(entry.get("created_at"), "dataset.created_at")
+        for snap_id in _require_str_list(entry.get("snapshot_ids"), "dataset.snapshot_ids"):
+            _require_entity_id(snap_id, "SNP", "dataset.snapshot_ids[]")
+        datasets.append(entry)
+
+    snapshots: list[dict[str, Any]] = []
+    snapshot_fingerprints: dict[str, str] = {}
+    for item in cast(list[object], raw_snapshots):
+        entry = _require_dict(item, "evidence_references.snapshots[]")
+        snapshot_id = _require_entity_id(entry.get("snapshot_id"), "SNP", "snapshot.snapshot_id")
+        if snapshot_id in snapshot_fingerprints:
+            raise BundleError(f"duplicate snapshot reference {snapshot_id}")
+        dataset_id = _require_entity_id(entry.get("dataset_id"), "DS", "snapshot.dataset_id")
+        if not omissions and dataset_id not in dataset_ids:
+            raise BundleError(f"snapshot {snapshot_id} references unknown dataset {dataset_id}")
+        _require_str(entry.get("directory"), "snapshot.directory")
+        _require_str(entry.get("created_at"), "snapshot.created_at")
+        acquired_at = entry.get("acquired_at")
+        if acquired_at is not None and not isinstance(acquired_at, str):
+            raise BundleError("snapshot.acquired_at must be a string or null")
+        _require_int(entry.get("object_count"), "snapshot.object_count")
+        _require_int(entry.get("relationship_count"), "snapshot.relationship_count")
+        fingerprint = _require_hex64(entry.get("input_fingerprint"), "snapshot.input_fingerprint")
+        complete = entry.get("complete")
+        if complete is not None and not isinstance(complete, bool):
+            raise BundleError("snapshot.complete must be a boolean or null")
+        _require_dict(entry.get("source"), "snapshot.source")
+        _require_str_list(entry.get("limitations"), "snapshot.limitations")
+        snapshot_fingerprints[snapshot_id] = fingerprint
+        snapshots.append(entry)
+
+    snapshot_omitted = any("snapshot references were omitted" in item for item in omissions)
+    runs: list[dict[str, Any]] = []
+    run_ids: set[str] = set()
+    for item in cast(list[object], raw_runs):
+        entry = _require_dict(item, "evidence_references.runs[]")
+        run_id = _require_entity_id(entry.get("run_id"), "RUN", "run.run_id")
+        if run_id in run_ids:
+            raise BundleError(f"duplicate run reference {run_id}")
+        run_ids.add(run_id)
+        kind = _require_str(entry.get("kind"), "run.kind")
+        if kind not in {"report", "investigation", "comparison"}:
+            raise BundleError(f"run {run_id} has invalid kind {kind!r}")
+        _require_str(entry.get("created_at"), "run.created_at")
+        _require_str(entry.get("tool_version"), "run.tool_version")
+        _require_str(entry.get("report_schema_version"), "run.report_schema_version")
+        _require_str(entry.get("input_fingerprint_algorithm"), "run.input_fingerprint_algorithm")
+        _require_hex64(entry.get("input_fingerprint"), "run.input_fingerprint")
+        _require_dict(entry.get("rule_versions"), "run.rule_versions")
+        _require_dict(entry.get("analysis_configuration"), "run.analysis_configuration")
+        _require_dict(entry.get("result_summary"), "run.result_summary")
+        _require_dict(entry.get("reproducibility"), "run.reproducibility")
+
+        single_ref = entry.get("dataset")
+        if single_ref is not None:
+            ref_dict = _require_dict(single_ref, "run.dataset")
+            ref_ds = _require_entity_id(ref_dict.get("dataset_id"), "DS", "run.dataset.dataset_id")
+            ref_snp = _require_entity_id(
+                ref_dict.get("snapshot_id"), "SNP", "run.dataset.snapshot_id"
+            )
+            if not omissions and ref_ds not in dataset_ids:
+                raise BundleError(f"run {run_id} references unknown dataset {ref_ds}")
+            if not snapshot_omitted and ref_snp not in snapshot_fingerprints:
+                raise BundleError(f"run {run_id} references unknown snapshot {ref_snp}")
+
+        raw_related = entry.get("datasets", [])
+        if not isinstance(raw_related, list):
+            raise BundleError("run.datasets must be a list")
+        if kind == "comparison" and len(raw_related) != 2:
+            raise BundleError(f"comparison run {run_id} must reference exactly two snapshots")
+        for related in raw_related:
+            rel_dict = _require_dict(related, "run.datasets[]")
+            rel_ds = _require_entity_id(
+                rel_dict.get("dataset_id"), "DS", "run.datasets[].dataset_id"
+            )
+            rel_snp = _require_entity_id(
+                rel_dict.get("snapshot_id"), "SNP", "run.datasets[].snapshot_id"
+            )
+            if not omissions and rel_ds not in dataset_ids:
+                raise BundleError(f"run {run_id} references unknown dataset {rel_ds}")
+            if not snapshot_omitted and rel_snp not in snapshot_fingerprints:
+                raise BundleError(f"run {run_id} references unknown snapshot {rel_snp}")
+        runs.append(entry)
+
+    comparisons: list[dict[str, Any]] = []
+    comparison_run_ids: set[str] = set()
+    for item in cast(list[object], raw_comparisons):
+        entry = _require_dict(item, "evidence_references.comparisons[]")
+        run_id = _require_entity_id(entry.get("run_id"), "RUN", "comparison.run_id")
+        if run_id in comparison_run_ids:
+            raise BundleError(f"duplicate comparison run reference {run_id}")
+        comparison_run_ids.add(run_id)
+        before_snp = _require_entity_id(
+            entry.get("before_snapshot_id"), "SNP", "comparison.before_snapshot_id"
+        )
+        after_snp = _require_entity_id(
+            entry.get("after_snapshot_id"), "SNP", "comparison.after_snapshot_id"
+        )
+        before_fp = _require_hex64(entry.get("before_fingerprint"), "comparison.before_fingerprint")
+        after_fp = _require_hex64(entry.get("after_fingerprint"), "comparison.after_fingerprint")
+        _require_str(entry.get("comparison_schema_version"), "comparison.comparison_schema_version")
+        _require_str(entry.get("created_at"), "comparison.created_at")
+        _require_dict(entry.get("analysis_configuration"), "comparison.analysis_configuration")
+        if not snapshot_omitted:
+            for side, snp_id, fp in (
+                ("before", before_snp, before_fp),
+                ("after", after_snp, after_fp),
+            ):
+                if snp_id not in snapshot_fingerprints:
+                    raise BundleError(
+                        f"comparison {run_id} references unknown {side} snapshot {snp_id}"
+                    )
+                if snapshot_fingerprints[snp_id] != fp:
+                    raise BundleError(
+                        f"comparison {run_id} {side} fingerprint does not match snapshot {snp_id}"
+                    )
+        comparisons.append(entry)
+
+    inv_datasets = set(cast(list[str], investigation["dataset_ids"]))
+    inv_snapshots = set(cast(list[str], investigation["snapshot_ids"]))
+    inv_runs = set(cast(list[str], investigation["run_ids"]))
+    inv_comparisons = set(cast(list[str], investigation["comparison_run_ids"]))
+    if not omissions:
+        if dataset_ids != inv_datasets:
+            raise BundleError(
+                "investigation.dataset_ids does not match evidence_references.datasets"
+            )
+        if set(snapshot_fingerprints) != inv_snapshots:
+            raise BundleError(
+                "investigation.snapshot_ids does not match evidence_references.snapshots"
+            )
+        if run_ids != inv_runs:
+            raise BundleError("investigation.run_ids does not match evidence_references.runs")
+        if comparison_run_ids != inv_comparisons:
+            raise BundleError(
+                "investigation.comparison_run_ids does not match evidence_references.comparisons"
+            )
+    else:
+        if not (
+            dataset_ids <= inv_datasets
+            and set(snapshot_fingerprints) <= inv_snapshots
+            and run_ids <= inv_runs
+            and comparison_run_ids <= inv_comparisons
+        ):
+            raise BundleError("evidence_references contains IDs absent from investigation summary")
+
+    return datasets, snapshots, runs, comparisons, snapshot_fingerprints
+
+
+def _validate_bundle_derived(
+    value: object,
+    snapshot_ids: set[str],
+) -> tuple[list[dict[str, Any]], set[str], bool]:
+    derived = _require_dict(value, "derived_findings")
+    _require_str(derived.get("description"), "derived_findings.description")
+    if "tool_version" in derived:
+        _require_str(derived.get("tool_version"), "derived_findings.tool_version")
+    if "rule_versions" in derived:
+        rules = _require_dict(derived.get("rule_versions"), "derived_findings.rule_versions")
+        for key, version in rules.items():
+            _require_str(key, "derived_findings.rule_versions key")
+            _require_str(version, "derived_findings.rule_versions value")
+
+    truncated = derived.get("truncated")
+    if not isinstance(truncated, bool):
+        raise BundleError("derived_findings.truncated must be a boolean")
+    omissions = _require_str_list(derived.get("omissions"), "derived_findings.omissions")
+    if truncated and not omissions:
+        raise BundleError("truncated derived_findings must list explicit omissions")
+
+    raw_snapshots = derived.get("snapshots")
+    if not isinstance(raw_snapshots, list):
+        raise BundleError("derived_findings.snapshots must be a list")
+    expected_counts: dict[str, int] = {}
+    for item in raw_snapshots:
+        entry = _require_dict(item, "derived_findings.snapshots[]")
+        snp_id = _require_entity_id(
+            entry.get("snapshot_id"), "SNP", "derived_findings.snapshots[].snapshot_id"
+        )
+        if snp_id in expected_counts:
+            raise BundleError(f"duplicate derived_findings snapshot summary for {snp_id}")
+        if snp_id not in snapshot_ids:
+            raise BundleError(f"derived_findings references unknown snapshot {snp_id}")
+        total = _require_int(
+            entry.get("finding_count"), "derived_findings.snapshots[].finding_count"
+        )
+        included = _require_int(
+            entry.get("included_finding_count"),
+            "derived_findings.snapshots[].included_finding_count",
+        )
+        if included > total:
+            raise BundleError(f"snapshot {snp_id} included_finding_count exceeds finding_count")
+        unmodeled = entry.get("unmodeled_observations")
+        if not isinstance(unmodeled, list) or any(not isinstance(obs, dict) for obs in unmodeled):
+            raise BundleError(
+                "derived_findings.snapshots[].unmodeled_observations must be a list of objects"
+            )
+        expected_counts[snp_id] = included
+
+    if set(expected_counts) != snapshot_ids:
+        raise BundleError("derived_findings.snapshots does not match evidence_references.snapshots")
+
+    raw_findings = derived.get("findings")
+    if not isinstance(raw_findings, list):
+        raise BundleError("derived_findings.findings must be a list")
+    if len(raw_findings) > MAX_BUNDLE_FINDINGS:
+        raise BundleError(
+            f"derived_findings.findings exceeds the {MAX_BUNDLE_FINDINGS}-finding bundle limit"
+        )
+    finding_count = _require_int(derived.get("finding_count"), "derived_findings.finding_count")
+    if finding_count != len(raw_findings):
+        raise BundleError("derived_findings.finding_count does not match findings length")
+
+    actual_counts = {snp_id: 0 for snp_id in snapshot_ids}
+    finding_ids: set[str] = set()
+    findings: list[dict[str, Any]] = []
+    for item in raw_findings:
+        entry = _require_dict(item, "derived_findings.findings[]")
+        finding_id = _require_str(entry.get("finding_id"), "derived_findings.findings[].finding_id")
+        snp_id = _require_entity_id(
+            entry.get("derived_from_snapshot_id"),
+            "SNP",
+            "derived_findings.findings[].derived_from_snapshot_id",
+        )
+        if snp_id not in snapshot_ids:
+            raise BundleError(f"finding {finding_id} references unknown snapshot {snp_id}")
+        actual_counts[snp_id] += 1
+        finding_ids.add(finding_id)
+        findings.append(entry)
+
+    if actual_counts != expected_counts:
+        raise BundleError(
+            "derived_findings per-snapshot counts do not match snapshot summary counts"
+        )
+    return findings, finding_ids, truncated
+
+
+def _validate_bundle_annotations(value: object, finding_ids: set[str]) -> dict[str, dict[str, Any]]:
+    section = _require_dict(value, "analyst_annotations")
+    _require_str(section.get("description"), "analyst_annotations.description")
+    _require_str_list(section.get("omissions"), "analyst_annotations.omissions")
+    raw_annotations = _require_dict(section.get("annotations"), "analyst_annotations.annotations")
+    if len(raw_annotations) > MAX_BUNDLE_ANNOTATIONS:
+        raise BundleError(
+            f"analyst_annotations exceeds the {MAX_BUNDLE_ANNOTATIONS}-annotation bundle limit"
+        )
+    count = _require_int(section.get("count"), "analyst_annotations.count")
+    if count != len(raw_annotations):
+        raise BundleError("analyst_annotations.count does not match annotations length")
+    if "investigation_notes" in section:
+        notes = section.get("investigation_notes")
+        if not isinstance(notes, list) or any(not isinstance(item, dict) for item in notes):
+            raise BundleError("analyst_annotations.investigation_notes must be a list of objects")
+
+    validated: dict[str, dict[str, Any]] = {}
+    for finding_id, annotation in raw_annotations.items():
+        if not isinstance(finding_id, str) or finding_id not in finding_ids:
+            raise BundleError(
+                f"annotation references finding {finding_id!r} not present in derived_findings"
+            )
+        validated[finding_id] = _require_dict(annotation, f"analyst_annotations[{finding_id!r}]")
+    return validated
+
+
+def _verify_workspace_fingerprints(
+    workspace_root: Path,
+    snapshots: list[dict[str, Any]],
+    comparisons: list[dict[str, Any]],
+) -> None:
+    registry = read_registry(workspace_root, create_missing=False)
+    registered_snapshots = _require_dict(registry.get("snapshots"), "registry.snapshots")
+    for snapshot in snapshots:
+        snapshot_id = cast(str, snapshot["snapshot_id"])
+        stored = registered_snapshots.get(snapshot_id)
+        if not isinstance(stored, dict):
+            raise BundleError(
+                f"snapshot {snapshot_id} is not registered in workspace registry.json"
+            )
+        if stored.get("input_fingerprint") != snapshot["input_fingerprint"]:
+            raise BundleError(
+                f"snapshot {snapshot_id} SHA-256 fingerprint does not match workspace registry.json"
+            )
+        if stored.get("dataset_id") != snapshot["dataset_id"]:
+            raise BundleError(
+                f"snapshot {snapshot_id} dataset_id does not match workspace registry.json"
+            )
+        if stored.get("directory") != snapshot["directory"]:
+            raise BundleError(
+                f"snapshot {snapshot_id} directory does not match workspace registry.json"
+            )
+    for comparison in comparisons:
+        run_id = cast(str, comparison["run_id"])
+        for side in ("before", "after"):
+            snapshot_id = cast(str, comparison[f"{side}_snapshot_id"])
+            stored = registered_snapshots.get(snapshot_id)
+            if not isinstance(stored, dict):
+                raise BundleError(
+                    f"comparison {run_id} snapshot {snapshot_id} is not in workspace registry.json"
+                )
+            if stored.get("input_fingerprint") != comparison[f"{side}_fingerprint"]:
+                raise BundleError(
+                    f"comparison {run_id} {side} fingerprint does not match workspace registry.json"
+                )
+
+
+def verify_investigation_bundle(
+    path: Path | str,
+    *,
+    workspace_root: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only, bounded validation of an exported investigation bundle."""
+    bundle_path = Path(path)
+    bundle = _load_bounded_bundle_json(bundle_path)
+    required_sections = {
+        "bundle_schema_version",
+        "investigation",
+        "evidence_references",
+        "derived_findings",
+        "analyst_annotations",
+        "limitations",
+    }
+    missing = sorted(required_sections - set(bundle))
+    if missing:
+        raise BundleError(f"bundle is missing required section(s): {', '.join(missing)}")
+    version = _require_str(bundle.get("bundle_schema_version"), "bundle_schema_version")
+    if version != BUNDLE_SCHEMA_VERSION:
+        raise BundleError(f"unsupported bundle_schema_version: {version!r}")
+
+    investigation = _validate_bundle_investigation(bundle["investigation"])
+    datasets, snapshots, runs, comparisons, snapshot_fingerprints = _validate_bundle_evidence(
+        bundle["evidence_references"],
+        investigation,
+    )
+    findings, finding_ids, truncated = _validate_bundle_derived(
+        bundle["derived_findings"],
+        set(snapshot_fingerprints),
+    )
+    annotations = _validate_bundle_annotations(bundle["analyst_annotations"], finding_ids)
+    _require_str_list(bundle["limitations"], "limitations", non_empty=True)
+
+    if workspace_root is not None:
+        _verify_workspace_fingerprints(workspace_root, snapshots, comparisons)
+
+    return {
+        "valid": True,
+        "bundle_schema_version": version,
+        "investigation_id": investigation["investigation_id"],
+        "dataset_count": len(datasets),
+        "snapshot_count": len(snapshots),
+        "run_count": len(runs),
+        "comparison_count": len(comparisons),
+        "finding_count": len(findings),
+        "annotation_count": len(annotations),
+        "truncated": truncated,
+        "workspace_verified": workspace_root is not None,
+        "path": str(bundle_path),
+    }

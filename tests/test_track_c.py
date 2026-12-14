@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
 
 import lattice.bundle as bundle_module
 from lattice import __version__
+from lattice.bundle import BundleError, verify_investigation_bundle
 from lattice.cli import app
 from lattice.lifecycle import LifecycleError, check_lifecycle
 
@@ -627,3 +630,212 @@ def test_investigation_export_bundle_separation_determinism_and_bounds(
     assert "fingerprint does not match" in tampered_res.stderr
     with pytest.raises(LifecycleError):
         raise LifecycleError("sanity")
+
+
+def test_verify_investigation_bundle_unit_and_cli_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, root = _setup_workspace(tmp_path, monkeypatch)
+    snap1_zip = _write_collection(tmp_path, "before.zip", delegated=True)
+    snap2_zip = _write_collection(tmp_path, "after.zip", extra_user=True, delegated=True)
+
+    snp1 = json.loads(runner.invoke(app, ["--json", "import", str(snap1_zip)]).stdout)[
+        "snapshot_id"
+    ]
+    snp2 = json.loads(
+        runner.invoke(app, ["--json", "import", str(snap2_zip), "--dataset", "before"]).stdout
+    )["snapshot_id"]
+
+    inv_id = json.loads(
+        runner.invoke(app, ["--json", "investigation", "create", "--title", "Verify bundle"]).stdout
+    )["investigation_id"]
+    assert (
+        runner.invoke(
+            app,
+            [
+                "compare",
+                snp1,
+                snp2,
+                "--source",
+                USER_ID,
+                "--target",
+                GROUP_ID,
+                "--investigation",
+                inv_id,
+            ],
+        ).exit_code
+        == 0
+    )
+
+    report_res = runner.invoke(
+        app,
+        [
+            "report",
+            snp1,
+            "--source",
+            USER_ID,
+            "--target",
+            GROUP_ID,
+            "--format",
+            "json",
+            "--record-run",
+        ],
+    )
+    assert report_res.exit_code == 0, report_res.output
+    run_id = report_res.stderr.split("Recorded analysis run ", maxsplit=1)[1].split()[0]
+    assert runner.invoke(app, ["investigation", "add-run", inv_id, run_id]).exit_code == 0
+
+    finding_id = json.loads(runner.invoke(app, ["--json", "findings"]).stdout)["findings"][0][
+        "finding_id"
+    ]
+    assert (
+        runner.invoke(
+            app,
+            [
+                "annotate",
+                finding_id,
+                "--status",
+                "accepted-risk",
+                "--justification",
+                "Documented exception",
+            ],
+        ).exit_code
+        == 0
+    )
+
+    bundle_path = tmp_path / "valid-bundle.json"
+    exp_res = runner.invoke(app, ["investigation", "export", inv_id, "--output", str(bundle_path)])
+    assert exp_res.exit_code == 0, exp_res.output
+
+    # Valid standalone verification (human-readable and global --json).
+    human_ok = runner.invoke(app, ["investigation", "verify-bundle", str(bundle_path)])
+    assert human_ok.exit_code == 0, human_ok.output
+    assert f"Verified investigation bundle {inv_id}" in human_ok.stdout
+
+    json_ok = runner.invoke(app, ["--json", "investigation", "verify-bundle", str(bundle_path)])
+    assert json_ok.exit_code == 0, json_ok.output
+    json_doc = json.loads(json_ok.stdout)
+    assert json_doc["command"] == "investigation_verify_bundle"
+    assert json_doc["valid"] is True
+    assert json_doc["workspace_verified"] is False
+    assert json_doc["snapshot_count"] == 2
+    assert json_doc["run_count"] == 1
+    assert json_doc["comparison_count"] == 1
+
+    # Valid --workspace verification without modifying registry.json.
+    registry_file = root / "registry.json"
+    registry_before = registry_file.read_bytes()
+    ws_ok = runner.invoke(
+        app, ["--json", "investigation", "verify-bundle", str(bundle_path), "--workspace"]
+    )
+    assert ws_ok.exit_code == 0, ws_ok.output
+    assert json.loads(ws_ok.stdout)["workspace_verified"] is True
+    assert registry_file.read_bytes() == registry_before
+
+    # Symlink, directory, empty file, oversized file, malformed JSON, and non-finite numbers fail.
+    symlink_path = tmp_path / "link-bundle.json"
+    symlink_path.symlink_to(bundle_path)
+    assert runner.invoke(app, ["investigation", "verify-bundle", str(symlink_path)]).exit_code == 2
+    assert runner.invoke(app, ["investigation", "verify-bundle", str(tmp_path)]).exit_code == 2
+
+    empty_path = tmp_path / "empty.json"
+    empty_path.write_text("", encoding="utf-8")
+    assert runner.invoke(app, ["investigation", "verify-bundle", str(empty_path)]).exit_code == 2
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not json", encoding="utf-8")
+    assert runner.invoke(app, ["investigation", "verify-bundle", str(bad_json)]).exit_code == 2
+
+    nan_json = tmp_path / "nan.json"
+    raw_text = bundle_path.read_text(encoding="utf-8")
+    nan_json.write_text(
+        raw_text.replace('"object_count":3', '"object_count":NaN'), encoding="utf-8"
+    )
+    nan_res = runner.invoke(app, ["investigation", "verify-bundle", str(nan_json)])
+    assert nan_res.exit_code == 2
+    assert "non-finite" in nan_res.stderr
+
+    monkeypatch.setattr(bundle_module, "MAX_REPORT_BYTES", 100)
+    with pytest.raises(BundleError, match="limit"):
+        verify_investigation_bundle(bundle_path)
+    monkeypatch.undo()
+    _environment(tmp_path, monkeypatch)
+
+    def write_variant(name: str, mutator: Callable[[dict[str, Any]], Any]) -> Path:
+        candidate = json.loads(raw_text)
+        assert isinstance(candidate, dict)
+        mutator(candidate)
+        target = tmp_path / f"{name}.json"
+        target.write_text(json.dumps(candidate), encoding="utf-8")
+        return target
+
+    # Unsupported schema version.
+    bad_schema = write_variant(
+        "bad-schema", lambda doc: doc.__setitem__("bundle_schema_version", "2.0")
+    )
+    assert runner.invoke(app, ["investigation", "verify-bundle", str(bad_schema)]).exit_code == 2
+
+    # Missing required top-level sections.
+    def _drop_section(name: str) -> Callable[[dict[str, Any]], None]:
+        def _mutate(doc: dict[str, Any]) -> None:
+            doc.pop(name)
+
+        return _mutate
+
+    for section in (
+        "evidence_references",
+        "derived_findings",
+        "analyst_annotations",
+        "limitations",
+    ):
+        missing = write_variant(f"missing-{section}", _drop_section(section))
+        assert runner.invoke(app, ["investigation", "verify-bundle", str(missing)]).exit_code == 2
+
+    # Internal reference mismatch: annotation referencing absent finding.
+    orphan_ann = write_variant(
+        "orphan-ann",
+        lambda doc: (
+            doc["analyst_annotations"]["annotations"].__setitem__("LAT-NONEXISTENT0001", {}),
+            doc["analyst_annotations"].__setitem__("count", 2),
+        ),
+    )
+    orphan_ann_res = runner.invoke(app, ["investigation", "verify-bundle", str(orphan_ann)])
+    assert orphan_ann_res.exit_code == 2
+    assert "not present in derived_findings" in orphan_ann_res.stderr
+
+    # Internal reference mismatch: run referencing unknown snapshot.
+    bad_run = write_variant(
+        "bad-run",
+        lambda doc: doc["evidence_references"]["runs"][0]["dataset"].__setitem__(
+            "snapshot_id", "SNP-DEADBEEF"
+        ),
+    )
+    bad_run_res = runner.invoke(app, ["investigation", "verify-bundle", str(bad_run)])
+    assert bad_run_res.exit_code == 2
+    assert "unknown snapshot" in bad_run_res.stderr
+
+    # Workspace check fails closed when snapshot fingerprint mismatches registry.json.
+    def _mutate_before_fp(doc: dict[str, Any]) -> None:
+        comp = doc["evidence_references"]["comparisons"][0]
+        comp["before_fingerprint"] = "0" * 64
+        for snap in doc["evidence_references"]["snapshots"]:
+            if snap["snapshot_id"] == comp["before_snapshot_id"]:
+                snap["input_fingerprint"] = "0" * 64
+
+    fp_mismatch = write_variant("fp-mismatch", _mutate_before_fp)
+    # Without --workspace, internal comparison & snapshot match each other, so it passes;
+    assert runner.invoke(app, ["investigation", "verify-bundle", str(fp_mismatch)]).exit_code == 0
+    # With --workspace, mismatch against registry.json fails closed with exit 2.
+    ws_fail = runner.invoke(
+        app, ["investigation", "verify-bundle", str(fp_mismatch), "--workspace"]
+    )
+    assert ws_fail.exit_code == 2
+    assert "registry.json" in ws_fail.stderr
+
+    # --workspace is strictly read-only and never creates registry.json when absent.
+    registry_file.unlink()
+    missing_reg = runner.invoke(
+        app, ["investigation", "verify-bundle", str(bundle_path), "--workspace"]
+    )
+    assert missing_reg.exit_code == 2
+    assert not registry_file.exists()
