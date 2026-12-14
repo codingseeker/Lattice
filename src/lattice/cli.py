@@ -15,10 +15,14 @@ import typer
 
 from lattice import __version__
 from lattice.analysis import AnalysisError, AnalysisMode, analyze_paths
+from lattice.backup import WorkspaceBackupError, backup_workspace, verify_workspace_backup
 from lattice.bundle import (
     BundleError,
     build_investigation_bundle,
+    build_investigation_summary_report,
+    render_investigation_summary_markdown,
     serialize_bundle,
+    serialize_investigation_summary_json,
     verify_investigation_bundle,
 )
 from lattice.casework import CaseworkError, annotate_finding, read_casework
@@ -143,6 +147,10 @@ investigation_app = typer.Typer(
     name="investigation", help="Create and track persistent investigations."
 )
 app.add_typer(investigation_app, name="investigation")
+workspace_app = typer.Typer(
+    name="workspace", help="Back up and verify private local workspace state."
+)
+app.add_typer(workspace_app, name="workspace")
 run_app = typer.Typer(name="run", help="Inspect recorded analysis-run provenance.")
 app.add_typer(run_app, name="run")
 
@@ -929,6 +937,118 @@ def investigation_verify_bundle(
             f"{summary['snapshot_count']} snapshot(s), "
             f"{summary['finding_count']} derived finding(s), "
             f"{summary['annotation_count']} annotation(s)){suffix}"
+        )
+    )
+
+
+@investigation_app.command("report")
+def investigation_report(
+    investigation_id: str,
+    report_format: str | None = typer.Option(
+        None,
+        "--format",
+        help="Output format: markdown or json (defaults to json under --json, else markdown).",
+    ),
+    output: str | None = typer.Option(None, "--output", "-o"),
+    force: bool = typer.Option(False, "--force"),
+    max_findings: int = typer.Option(5_000, "--max-findings", min=1, max=5_000),
+) -> None:
+    """Render a deterministic investigation summary report without mutating evidence."""
+    selected_format = (
+        ("json" if _JSON_OUTPUT else "markdown") if report_format is None else report_format
+    )
+    if selected_format not in {"markdown", "json"}:
+        typer.echo("ERROR: --format must be markdown or json", err=True)
+        raise typer.Exit(code=2)
+    if force and output is None:
+        typer.echo("ERROR: --force requires --output", err=True)
+        raise typer.Exit(code=2)
+    try:
+        report_doc = build_investigation_summary_report(
+            workspace_path(), investigation_id, max_findings=max_findings
+        )
+        content = (
+            serialize_investigation_summary_json(report_doc)
+            if selected_format == "json"
+            else render_investigation_summary_markdown(report_doc)
+        )
+        if output is None:
+            if _json_requested() and selected_format == "markdown":
+                _emit_json(
+                    {
+                        "command": "investigation_report",
+                        "investigation_id": investigation_id,
+                        "format": "markdown",
+                        "finding_count": report_doc["summary"]["finding_count"],
+                        "truncated": report_doc["summary"]["truncated"],
+                        "content": content,
+                    }
+                )
+                return
+            typer.echo(content, nl=False)
+            return
+        written = write_report_content(content, output, overwrite=force)
+    except (
+        BundleError,
+        LifecycleError,
+        ReportSizeError,
+        ReportWriteError,
+        WorkspaceError,
+        OSError,
+    ) as exc:
+        typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    if _json_requested():
+        _emit_json(
+            {
+                "command": "investigation_report",
+                "investigation_id": investigation_id,
+                "format": selected_format,
+                "path": str(written),
+                "finding_count": report_doc["summary"]["finding_count"],
+                "truncated": report_doc["summary"]["truncated"],
+            }
+        )
+        return
+    typer.echo(
+        _escape_terminal_text(f"Wrote investigation report ({selected_format}) to {written}")
+    )
+
+
+@workspace_app.command("backup")
+def workspace_backup(destination: str) -> None:
+    """Copy private workspace state to a new directory with a SHA-256 manifest."""
+    try:
+        summary = backup_workspace(workspace_path(), destination)
+    except (WorkspaceBackupError, WorkspaceError, OSError) as exc:
+        typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    if _json_requested():
+        _emit_json({"command": "workspace_backup", **summary})
+        return
+    typer.echo(
+        _escape_terminal_text(
+            f"Backed up workspace ({summary['entry_count']} files, "
+            f"{summary['total_bytes']} bytes) to {summary['path']}"
+        )
+    )
+
+
+@workspace_app.command("verify-backup")
+def workspace_verify_backup(backup_path: str) -> None:
+    """Verify workspace backup permissions, symlinks, SHA-256 digests, and metadata."""
+    try:
+        summary = verify_workspace_backup(backup_path)
+    except (WorkspaceBackupError, WorkspaceError, OSError) as exc:
+        typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    if _json_requested():
+        _emit_json({"command": "workspace_verify_backup", **summary})
+        return
+    typer.echo(
+        _escape_terminal_text(
+            f"Verified workspace backup at {summary['path']} "
+            f"({summary['entry_count']} files, {summary['total_bytes']} bytes)."
         )
     )
 

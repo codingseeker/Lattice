@@ -651,6 +651,8 @@ and [\_\_init\_\_.py](../src/lattice/__init__.py).
   [relationship-semantics.md](relationship-semantics.md), and
   [data-model.md](data-model.md).
 
+- **Commit state:** committed on `main` (`59bf187`).
+
 ## Release v0.3.0 readiness & Milestone 6 verification (2026-12-14)
 
 Version updated from `0.2.0` to `0.3.0` in [pyproject.toml](../pyproject.toml)
@@ -700,6 +702,81 @@ and [\_\_init\_\_.py](../src/lattice/__init__.py).
   `lattice --json investigation create`, `lattice --json investigation export`,
   and `lattice --json investigation verify-bundle --workspace` all exited `0`.
   Repository `build/`, `dist/`, and `src/*.egg-info` artifacts were cleaned up.
-- **Commit state:** Milestone 5 and Milestone 6 / `v0.3.0` changes remain
-  uncommitted in the working tree for manual `git add` / `commit` / `tag` /
-  `push`.
+- **Commit state:** `v0.3.0` committed and tagged (`chore: validate SharpHound
+  v6 corpus quirks and prepare v0.3.0 release`, tag `v0.3.0` at `87e2a46`).
+
+## Milestone 7 verification (OU/GPO scope & domain trusts)
+
+- **Schema & ingest:** extended [models.py](../src/lattice/models.py),
+  [input.py](../src/lattice/input.py), and [sharphound.py](../src/lattice/sharphound.py)
+  within schema `1.0` to model `ou`, `gpo`, `blocks_inheritance`, `contains`,
+  `gpo_link` (`enforced`), and `domain_trust` (`trust_direction`, `trust_type`,
+  `sid_filtering_enabled`) with fail-closed validation and `invalid_records`
+  accounting. Existing member-only OpenGraph export limits in
+  [interop.py](../src/lattice/interop.py) remain unchanged.
+- **Versioned rules & scenarios:** added `LATTICE-AD-GPO-LINK-SCOPE-001` and
+  `LATTICE-AD-DOMAIN-TRUST-001` in [rules.py](../src/lattice/rules.py) and
+  [findings.py](../src/lattice/findings.py), expanded
+  `fixtures/scenarios/catalog.json`, `tests/test_scenarios.py`,
+  `tests/test_rules.py`, and `tests/test_workspace_import.py`, and updated
+  [relationship-semantics.md](relationship-semantics.md) and
+  [data-model.md](data-model.md).
+- **Verification & commit state:** **416 passed, 2 skipped**; committed on `main`
+  as `dfd16ad` (`feat: add conservative OU/GPO scope and domain trust semantics`).
+
+## Release v0.4.0 readiness & Milestone 8 verification (2026-12-14)
+
+Version updated from `0.3.0` to `0.4.0` in [pyproject.toml](../pyproject.toml)
+and [\_\_init\_\_.py](../src/lattice/__init__.py).
+
+### Workspace backup/recovery & investigation reports
+
+- **Workspace backup & verification ([backup.py](../src/lattice/backup.py)):**
+  added `lattice workspace backup <OUT_DIR>` and strictly read-only
+  `lattice workspace verify-backup <PATH>` (supporting global `--json`),
+  copying private workspace state (`workspace.json`, `registry.json`,
+  `investigations.json`, `datasets/`, `investigations/`, `runs/`, excluding
+  `reports/`) with a deterministic SHA-256 `backup-manifest.json`, `0700`
+  directories, `0600` files, symlink/traversal rejection, and clean restore
+  verification covered in `tests/test_workspace_backup.py`.
+- **Investigation summary reports ([bundle.py](../src/lattice/bundle.py),
+  [cli.py](../src/lattice/cli.py)):** added
+  `lattice investigation report <INV_ID> --format markdown|json [--output PATH]`
+  (`investigation_report_schema_version: "1.0"`), synthesizing datasets,
+  snapshots, recorded runs, snapshot comparisons, derived findings, separate
+  analyst annotations, and limitations within `MAX_REPORT_BYTES` without
+  mutating evidence. Covered in `tests/test_track_c.py` and documented in
+  [lifecycle.md](lifecycle.md) and [reporting.md](reporting.md).
+
+### v0.4.0 verification gate
+
+- **Full suite:** `.venv/bin/python -m pytest -q` → **420 passed, 2 skipped**
+  (422 collected; environment-gated skips at
+  `tests/test_security_regressions.py:346` and `:940`).
+- **Quality checks:** `.venv/bin/ruff check .` → `All checks passed!`;
+  `.venv/bin/ruff format --check .` → `57 files already formatted`;
+  `.venv/bin/mypy src tests` → `Success: no issues found in 38 source files`;
+  `.venv/bin/pip check` → `No broken requirements found.`; `git diff --check`
+  → exit `0`.
+- **Scenarios & benchmark:** `PYTHONPATH=src .venv/bin/python benchmarks/evaluate_scenarios.py`
+  → exit `0` (`lattice: "0.4.0"`, structural `12 TP / 0 FP / 0 FN`,
+  membership-context `8 TP / 0 FP / 0 FN`, `invalid_or_not_evaluated_cases: 14`,
+  security-transition metrics `not_evaluable`);
+  `PYTHONPATH=src .venv/bin/python benchmarks/benchmark_pipeline.py --sizes 100,1000 --repeats 2`
+  → exit `0` (`14.435 ms` at size 100, `141.246 ms` end-to-end at size 1000).
+- **Offline packaging smoke test:** `uv build --offline --out-dir
+  /tmp/lattice-v0.4.0-dist .` built
+  `lattice_ad_analysis-0.4.0-py3-none-any.whl` (128,549 bytes, 20 package
+  modules + 5 dist-info files) and `lattice_ad_analysis-0.4.0.tar.gz` (191,078
+  bytes). Installed into fresh CPython 3.14.6 venv (`/tmp/lattice-v0.4.0-venv`);
+  `uv pip check` reported all 14 packages compatible; outside the source tree in
+  `/tmp/lattice-v0.4.0-smoke`, `lattice --version` (`Lattice 0.4.0`),
+  `lattice --json --version`, `lattice --json init`, `lattice --json import`,
+  `lattice --json investigation create`,
+  `lattice --json investigation report --format markdown --output`,
+  `lattice --json investigation report --format json`,
+  `lattice --json workspace backup`, and `lattice --json workspace verify-backup`
+  all exited `0`. Temporary `build/`, `dist/`, and `src/*.egg-info` artifacts
+  were removed.
+- **Commit state:** Milestone 8 / `v0.4.0` changes remain uncommitted in the
+  working tree pending manual `git add` / `commit` / `tag` / `push`.

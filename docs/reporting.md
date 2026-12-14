@@ -142,3 +142,17 @@ A complete report with no paths/findings has this form (metadata values are illu
 ```
 
 An empty report means no review findings were produced under those options and available evidence; it is not evidence that the environment is secure.
+
+## Investigation-level summary reports
+
+```bash
+lattice investigation report INV-... --format markdown|json [--output PATH]
+```
+
+`lattice investigation report` synthesizes one `INV-*` investigation's linked
+datasets/snapshots, recorded `RUN-*` runs, snapshot-to-snapshot comparisons,
+derived findings (with `unmodeled_observations` and truncation notices), separate
+analyst annotations and investigation notes, and explicit limitations into a
+deterministic Markdown or JSON summary (`investigation_report_schema_version: "1.0"`).
+It reuses `MAX_REPORT_BYTES` (32 MiB) and atomic `write_report_content` output
+safeguards and never modifies workspace evidence or existing annotations.

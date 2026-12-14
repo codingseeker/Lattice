@@ -42,11 +42,18 @@ from lattice.lifecycle import (
     read_registry,
     read_run,
 )
-from lattice.reporting import MAX_REPORT_BYTES, ReportSizeError
+from lattice.reporting import (
+    MAX_REPORT_BYTES,
+    ReportSizeError,
+    _check_report_size,
+    _markdown_code,
+    _markdown_text,
+)
 from lattice.rules import evaluate_unmodeled_observations, list_rules
 from lattice.workspace import WorkspaceError, read_metadata
 
 BUNDLE_SCHEMA_VERSION = "1.0"
+INVESTIGATION_REPORT_SCHEMA_VERSION = "1.0"
 MAX_BUNDLE_SNAPSHOTS = 100
 MAX_BUNDLE_RUNS = 500
 MAX_BUNDLE_FINDINGS = 5_000
@@ -874,3 +881,262 @@ def verify_investigation_bundle(
         "workspace_verified": workspace_root is not None,
         "path": str(bundle_path),
     }
+
+
+def build_investigation_summary_report(
+    root: Path,
+    investigation_id: str,
+    *,
+    max_findings: int = MAX_BUNDLE_FINDINGS,
+) -> dict[str, Any]:
+    """Synthesize a deterministic, read-only investigation report without mutating evidence."""
+    bundle = build_investigation_bundle(root, investigation_id, max_findings=max_findings)
+    evidence = cast(dict[str, Any], bundle["evidence_references"])
+    derived = cast(dict[str, Any], bundle["derived_findings"])
+    annotations_block = cast(dict[str, Any], bundle["analyst_annotations"])
+    datasets = cast(list[dict[str, Any]], evidence["datasets"])
+    snapshots = cast(list[dict[str, Any]], evidence["snapshots"])
+    runs = cast(list[dict[str, Any]], evidence["runs"])
+    comparisons = cast(list[dict[str, Any]], evidence["comparisons"])
+    snap_summaries = cast(list[dict[str, Any]], derived["snapshots"])
+    findings = cast(list[dict[str, Any]], derived["findings"])
+    annotations = cast(dict[str, dict[str, Any]], annotations_block["annotations"])
+
+    annotation_status_counts = {
+        status: sum(1 for entry in annotations.values() if entry.get("status") == status)
+        for status in ("open", "accepted-risk", "false-positive")
+    }
+    by_category = {
+        category: sum(1 for finding in findings if finding.get("category") == category)
+        for category in sorted({str(finding.get("category", "unknown")) for finding in findings})
+    }
+    unmodeled_count = sum(
+        len(cast(list[object], entry.get("unmodeled_observations", []))) for entry in snap_summaries
+    )
+    return {
+        "investigation_report_schema_version": INVESTIGATION_REPORT_SCHEMA_VERSION,
+        "tool_name": "Lattice",
+        "tool_version": __version__,
+        "investigation": bundle["investigation"],
+        "summary": {
+            "dataset_count": len(datasets),
+            "snapshot_count": len(snapshots),
+            "run_count": len(runs),
+            "comparison_count": len(comparisons),
+            "finding_count": len(findings),
+            "unmodeled_observation_count": unmodeled_count,
+            "annotated_finding_count": len(annotations),
+            "annotation_status_counts": annotation_status_counts,
+            "by_category": by_category,
+            "truncated": bool(derived["truncated"]),
+        },
+        "evidence_references": evidence,
+        "derived_findings": derived,
+        "analyst_annotations": annotations_block,
+        "limitations": list(
+            dict.fromkeys(
+                [
+                    *cast(list[str], bundle["limitations"]),
+                    "Investigation summary counts reflect persisted workspace evidence and derived "
+                    "findings within configured bounds; no live directory state or exploitability "
+                    "is verified.",
+                ]
+            )
+        ),
+    }
+
+
+def serialize_investigation_summary_json(report: dict[str, Any]) -> str:
+    """Serialize an investigation summary report deterministically within MAX_REPORT_BYTES."""
+    content = (
+        json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
+    )
+    _check_report_size(content)
+    return content
+
+
+def _render_findings_markdown_section(
+    findings: list[dict[str, Any]],
+    snap_summaries: list[dict[str, Any]],
+    omissions: list[str],
+    annotations: dict[str, dict[str, Any]],
+) -> list[str]:
+    lines = ["", "## Derived Findings"]
+    for omission in omissions:
+        lines.append(f"- Omission notice: {_markdown_text(omission)}")
+    for snap in snap_summaries:
+        lines.append(
+            f"- Snapshot {_markdown_code(str(snap['snapshot_id']))}: "
+            f"{snap['included_finding_count']}/{snap['finding_count']} finding(s) included; "
+            f"{len(cast(list[object], snap.get('unmodeled_observations', [])))} unmodeled "
+            "observation(s)"
+        )
+    if not findings:
+        lines.extend(
+            [
+                "",
+                "No derived findings were generated for linked snapshots. "
+                "Absence of findings does not prove the environment is secure.",
+            ]
+        )
+    for finding in findings:
+        fid = str(finding["finding_id"])
+        snap_origin = str(finding.get("derived_from_snapshot_id", "unknown"))
+        ann = annotations.get(fid)
+        ann_status = str(ann.get("status", "open")) if isinstance(ann, dict) else "open"
+        lines.extend(
+            [
+                "",
+                f"### {_markdown_text(str(finding['title']))}",
+                "",
+                f"- Finding ID: {_markdown_code(fid)}",
+                f"- Derived from snapshot: {_markdown_code(snap_origin)}",
+                f"- Rule: `{finding['rule_id']}` v{finding['rule_version']}",
+                f"- Category: `{finding['category']}`",
+                f"- Source -> Target: {_markdown_code(str(finding['source_id']))} -> "
+                f"{_markdown_code(str(finding['target_id']))}",
+                f"- Severity / Confidence: `{finding['severity']}` / `{finding['confidence']}`",
+                f"- Analyst status (separate annotation): `{ann_status}`",
+                "",
+                _markdown_text(str(finding["explanation"])),
+            ]
+        )
+        for path in cast(list[dict[str, Any]], finding.get("supporting_paths", [])):
+            lines.append(
+                "- Path: "
+                + " -> ".join(
+                    _markdown_code(str(obj_id)) for obj_id in cast(list[str], path["object_ids"])
+                )
+            )
+            for edge in cast(list[dict[str, Any]], path.get("relationships", [])):
+                lines.append(
+                    f"  - {_markdown_code(str(edge['relationship_id']))}: "
+                    f"{_markdown_code(str(edge['source_id']))} -{edge['relationship_type']}-> "
+                    f"{_markdown_code(str(edge['target_id']))}"
+                )
+    return lines
+
+
+def render_investigation_summary_markdown(report: dict[str, Any]) -> str:
+    """Render a deterministic, terminal- and Markdown-escaped investigation summary report."""
+    investigation = cast(dict[str, Any], report["investigation"])
+    summary = cast(dict[str, Any], report["summary"])
+    evidence = cast(dict[str, Any], report["evidence_references"])
+    derived = cast(dict[str, Any], report["derived_findings"])
+    annotations_block = cast(dict[str, Any], report["analyst_annotations"])
+
+    datasets = cast(list[dict[str, Any]], evidence["datasets"])
+    snapshots = cast(list[dict[str, Any]], evidence["snapshots"])
+    runs = cast(list[dict[str, Any]], evidence["runs"])
+    comparisons = cast(list[dict[str, Any]], evidence["comparisons"])
+    findings = cast(list[dict[str, Any]], derived["findings"])
+    snap_summaries = cast(list[dict[str, Any]], derived["snapshots"])
+    annotations = cast(dict[str, dict[str, Any]], annotations_block["annotations"])
+    inv_notes = cast(list[dict[str, Any]], annotations_block["investigation_notes"])
+
+    lines: list[str] = [
+        "# Lattice Investigation Summary Report",
+        "",
+        f"- Report schema: {report['investigation_report_schema_version']}",
+        f"- Tool: {report['tool_name']} {report['tool_version']}",
+        f"- Investigation: {_markdown_code(str(investigation['investigation_id']))} "
+        f"({_markdown_text(str(investigation['title']))})",
+        f"- Status: `{investigation['status']}`",
+        f"- Created: `{investigation['created_at']}`"
+        + (
+            f" by {_markdown_text(str(investigation['created_by']))}"
+            if investigation.get("created_by")
+            else ""
+        ),
+        f"- Last updated: `{investigation['updated_at']}`",
+        "",
+        "> Evidence records, derived findings, and analyst annotations remain strictly separate. "
+        "No graph or rule result confirms live directory permissions or exploitability.",
+        "",
+        "## Summary",
+        "",
+        f"- Linked datasets: {summary['dataset_count']}",
+        f"- Linked snapshots: {summary['snapshot_count']}",
+        f"- Recorded runs: {summary['run_count']}",
+        f"- Snapshot comparisons: {summary['comparison_count']}",
+        f"- Derived findings included: {summary['finding_count']}"
+        + (" (truncated)" if summary["truncated"] else ""),
+        f"- Unmodeled observations: {summary['unmodeled_observation_count']}",
+        f"- Annotated findings: {summary['annotated_finding_count']}",
+        "",
+        "## Datasets and Snapshots",
+    ]
+    if not datasets and not snapshots:
+        lines.extend(["", "No datasets or snapshots are attached to this investigation."])
+    for dataset in datasets:
+        lines.append(
+            f"- Dataset {_markdown_code(str(dataset['dataset_id']))}: "
+            f"{_markdown_text(str(dataset['name']))} "
+            f"(snapshots: {len(cast(list[object], dataset.get('snapshot_ids', [])))})"
+        )
+    for snap in snapshots:
+        lines.append(
+            f"- Snapshot {_markdown_code(str(snap['snapshot_id']))} "
+            f"(dataset {_markdown_code(str(snap['dataset_id']))}, "
+            f"dir {_markdown_code(str(snap['directory']))}): "
+            f"objects={snap['object_count']}, relationships={snap['relationship_count']}, "
+            f"complete={snap['complete']}, sha256=`{snap['input_fingerprint']}`"
+        )
+
+    lines.extend(["", "## Recorded Analysis Runs"])
+    if not runs:
+        lines.extend(["", "No analysis runs are linked to this investigation."])
+    for run in runs:
+        repro = cast(dict[str, Any], run.get("reproducibility", {}))
+        lines.append(
+            f"- Run {_markdown_code(str(run['run_id']))}: kind=`{run['kind']}`, "
+            f"created=`{run['created_at']}`, reproducibility=`{repro.get('status', 'unknown')}`, "
+            f"sha256=`{run['input_fingerprint']}`"
+        )
+
+    lines.extend(["", "## Snapshot Comparisons"])
+    if not comparisons:
+        lines.extend(["", "No snapshot-to-snapshot comparisons are linked to this investigation."])
+    for comp in comparisons:
+        lines.append(
+            f"- Comparison run {_markdown_code(str(comp['run_id']))}: "
+            f"{_markdown_code(str(comp['before_snapshot_id']))} -> "
+            f"{_markdown_code(str(comp['after_snapshot_id']))} "
+            f"(schema `{comp['comparison_schema_version']}`, created `{comp['created_at']}`)"
+        )
+
+    lines.extend(
+        _render_findings_markdown_section(
+            findings,
+            snap_summaries,
+            cast(list[str], derived.get("omissions", [])),
+            annotations,
+        )
+    )
+
+    lines.extend(["", "## Analyst Annotations and Notes"])
+    if not annotations and not inv_notes:
+        lines.extend(["", "No analyst annotations or investigation notes are recorded."])
+    for finding_id in sorted(annotations):
+        entry = annotations[finding_id]
+        justification = entry.get("justification")
+        detail = f"- {_markdown_code(finding_id)}: status=`{entry.get('status', 'open')}`"
+        if isinstance(justification, str) and justification:
+            detail += f", justification={_markdown_text(justification)}"
+        lines.append(detail)
+        for note_item in cast(list[object], entry.get("notes", [])):
+            lines.append(f"  - Note: {_markdown_text(str(note_item))}")
+    for note in inv_notes:
+        author = f" ({_markdown_text(str(note['by']))})" if note.get("by") else ""
+        lines.append(
+            f"- Note `{note.get('at', 'unknown')}`{author}: "
+            f"{_markdown_text(str(note.get('text', '')))}"
+        )
+
+    lines.extend(["", "## Limitations"])
+    for limitation in cast(list[str], report["limitations"]):
+        lines.append(f"- {_markdown_text(limitation)}")
+
+    content = "\n".join(lines) + "\n"
+    _check_report_size(content)
+    return content

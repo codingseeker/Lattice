@@ -50,6 +50,9 @@ lattice investigation add-run INV-... RUN-...
 lattice compare SNP-... SNP-... --source S-1-... --target S-1-... --investigation INV-...
 lattice investigation export INV-... --output bundle.json
 lattice investigation verify-bundle bundle.json [--workspace]
+lattice investigation report INV-... --format markdown|json [--output PATH]
+lattice workspace backup <OUT_DIR>
+lattice workspace verify-backup <PATH>
 ```
 
 Supported statuses are `open`, `active`, and `closed`. Explicit transitions are
@@ -83,6 +86,35 @@ limit, schema version, required sections, non-finite number rejection, and
 internal cross-reference integrity; `--workspace` additionally verifies that
 referenced snapshot SHA-256 fingerprints still match `registry.json` without
 modifying workspace state.
+
+`lattice investigation report INV-... --format markdown|json [--output PATH]`
+renders a bounded, deterministic summary report (`investigation_report_schema_version: "1.0"`)
+synthesizing an investigation's linked datasets and snapshots, recorded analysis
+runs, snapshot comparisons, derived findings, separate analyst annotations, and
+explicit limitations under the `MAX_REPORT_BYTES` limit without mutating source
+evidence.
+
+## Workspace backup and verification
+
+```bash
+lattice workspace backup <OUT_DIR>
+lattice workspace verify-backup <PATH>
+```
+
+- `lattice workspace backup` creates a new directory at `<OUT_DIR>` outside the
+  live workspace and copies only private workspace state (`workspace.json`,
+  `registry.json`, `investigations.json`, `datasets/`, `investigations/`,
+  `runs/`, excluding scratch `reports/`), accompanied by a deterministic
+  SHA-256 `backup-manifest.json` (`backup_schema_version: "1.0"`). All copied
+  directories use mode `0700`, all copied files use mode `0600`, symlinks and
+  non-regular files are refused, and the live workspace is never modified.
+- `lattice workspace verify-backup` verifies a backup directory strictly
+  read-only: it rejects symlinks, path traversal, non-`0700` directories,
+  non-`0600` files, unexpected or missing files, non-finite numbers, SHA-256 or
+  byte-count mismatches against `backup-manifest.json`, and invalid workspace or
+  snapshot fingerprint state. Restoring a verified backup tree (excluding
+  `backup-manifest.json`) into a private workspace directory can then be checked
+  with `lattice doctor`.
 
 ## Findings and analyst annotations
 

@@ -839,3 +839,176 @@ def test_verify_investigation_bundle_unit_and_cli_fail_closed(
     )
     assert missing_reg.exit_code == 2
     assert not registry_file.exists()
+
+
+def test_investigation_summary_report_markdown_json_bounds_and_non_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _environment(tmp_path, monkeypatch)
+    runner = CliRunner()
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    before_zip = _write_collection(tmp_path, "rep_v1.zip", extra_user=False)
+    after_zip = _write_collection(tmp_path, "rep_v2.zip", extra_user=True)
+    imp1 = json.loads(
+        runner.invoke(app, ["--json", "import", str(before_zip), "--dataset", "corp"]).stdout
+    )
+    imp2 = json.loads(
+        runner.invoke(app, ["--json", "import", str(after_zip), "--dataset", "corp"]).stdout
+    )
+    snp1 = imp1["snapshot_id"]
+    snp2 = imp2["snapshot_id"]
+
+    inv_id = json.loads(
+        runner.invoke(
+            app,
+            [
+                "--json",
+                "investigation",
+                "create",
+                "--title",
+                "Quarterly <Review> `Scope`",
+                "--by",
+                "analyst",
+            ],
+        ).stdout
+    )["investigation_id"]
+    assert (
+        runner.invoke(
+            app,
+            ["investigation", "status", inv_id, "--status", "active", "--note", "Started triage"],
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app,
+            [
+                "compare",
+                snp1,
+                snp2,
+                "--source",
+                USER_ID,
+                "--target",
+                GROUP_ID,
+                "--investigation",
+                inv_id,
+                "--by",
+                "analyst",
+            ],
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app,
+            [
+                "report",
+                snp2,
+                "--source",
+                USER_ID,
+                "--target",
+                GROUP_ID,
+                "--record-run",
+            ],
+        ).exit_code
+        == 0
+    )
+    runs_list = json.loads(runner.invoke(app, ["--json", "run", "list"]).stdout)["runs"]
+    report_run = next(item for item in runs_list if item["kind"] == "report")
+    assert (
+        runner.invoke(
+            app, ["investigation", "add-run", inv_id, str(report_run["run_id"])]
+        ).exit_code
+        == 0
+    )
+
+    findings_doc = json.loads(runner.invoke(app, ["--json", "findings", "--dataset", snp2]).stdout)
+    target_finding_id = findings_doc["findings"][0]["finding_id"]
+    assert (
+        runner.invoke(
+            app,
+            [
+                "annotate",
+                target_finding_id,
+                "--dataset",
+                snp2,
+                "--status",
+                "accepted-risk",
+                "--justification",
+                "Documented break-glass access",
+                "--by",
+                "analyst",
+            ],
+        ).exit_code
+        == 0
+    )
+
+    md_path = tmp_path / "inv-summary.md"
+    md_res = runner.invoke(
+        app,
+        ["investigation", "report", inv_id, "--format", "markdown", "--output", str(md_path)],
+    )
+    assert md_res.exit_code == 0, md_res.output
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "# Lattice Investigation Summary Report" in md_text
+    assert "## Datasets and Snapshots" in md_text
+    assert "## Recorded Analysis Runs" in md_text
+    assert "## Snapshot Comparisons" in md_text
+    assert "## Derived Findings" in md_text
+    assert "## Analyst Annotations and Notes" in md_text
+    assert "## Limitations" in md_text
+    assert "Documented break-glass access" in md_text
+    assert "Quarterly \\<Review\\> \\`Scope\\`" in md_text
+
+    # Without --force, overwriting an existing report fails cleanly.
+    assert (
+        runner.invoke(
+            app,
+            ["investigation", "report", inv_id, "--format", "markdown", "--output", str(md_path)],
+        ).exit_code
+        == 2
+    )
+
+    # Global --json writing a JSON report to a file emits metadata on stdout and report to disk.
+    json_path = tmp_path / "inv-summary.json"
+    json_res = runner.invoke(
+        app,
+        [
+            "--json",
+            "investigation",
+            "report",
+            inv_id,
+            "--format",
+            "json",
+            "--output",
+            str(json_path),
+        ],
+    )
+    assert json_res.exit_code == 0, json_res.output
+    stdout_meta = json.loads(json_res.stdout)
+    assert stdout_meta["command"] == "investigation_report"
+    assert stdout_meta["format"] == "json"
+    report_payload = json.loads(json_path.read_text(encoding="utf-8"))
+    assert report_payload["investigation_report_schema_version"] == "1.0"
+    assert report_payload["summary"]["snapshot_count"] == 2
+    assert report_payload["summary"]["comparison_count"] == 1
+    assert report_payload["summary"]["run_count"] == 1
+    assert report_payload["summary"]["annotated_finding_count"] == 1
+    assert len(report_payload["derived_findings"]["findings"]) >= 1
+
+    # Deterministic re-generation on unchanged workspace state.
+    repeat = runner.invoke(app, ["--json", "investigation", "report", inv_id])
+    assert repeat.exit_code == 0, repeat.output
+    assert json.loads(repeat.stdout) == report_payload
+
+    # Invalid format is rejected with exit 2.
+    assert (
+        runner.invoke(app, ["investigation", "report", inv_id, "--format", "html"]).exit_code == 2
+    )
+
+    # Enforces MAX_REPORT_BYTES limit.
+    monkeypatch.setattr(bundle_module, "MAX_REPORT_BYTES", 256, raising=False)
+    monkeypatch.setattr("lattice.reporting.MAX_REPORT_BYTES", 256, raising=False)
+    over_limit = runner.invoke(app, ["investigation", "report", inv_id, "--format", "json"])
+    assert over_limit.exit_code == 2
