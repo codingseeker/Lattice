@@ -137,3 +137,189 @@ five-version matrix rerun and does not certify a release.
 - **Residual risks:** no at-rest encryption, no signed releases/SBOM, no
   dependency lockfile, no audit log, and no multi-user authorization model.
   These are documented in [threat-model.md](threat-model.md) and the roadmap.
+
+## Milestone 1.1 release-blocking remediation (2026-11-10)
+
+This section records the remediation run for findings LAT-AUD-001 through
+LAT-AUD-017. It is a repository-environment re-check on CPython 3.14.8, not a
+rerun of the historical five-version matrix. All changes remain uncommitted
+working-tree changes; no commit, tag, push, or publication was performed.
+
+- **Baseline before changes:** 332 passed, 1 skipped; `ruff check .` reported one
+  import-order error in `src/lattice/cli.py`; `ruff format --check .` reported one
+  file needing formatting; `mypy src` passed.
+- **Full suite:** `.venv/bin/python -m pytest -q` → **345 passed, 1 skipped**
+  (346 collected). The single skip is the privileged device-node test at
+  `tests/test_security_regressions.py:939`, which requires `mknod` privileges the
+  environment does not grant. No test was weakened, skipped, or removed.
+- **Quality checks:** `.venv/bin/ruff check .` → `All checks passed!`;
+  `.venv/bin/ruff format --check .` → `48 files already formatted`;
+  `.venv/bin/mypy src` → `Success: no issues found in 16 source files`;
+  `.venv/bin/pip check` → `No broken requirements found`; `git diff --check` →
+  exit 0.
+- **`mypy .` note:** `mypy .` is not the release gate; it applies the strict
+  production configuration to tests and still reports pre-existing test
+  annotation errors. Generated `build/` and `dist/` trees are now excluded in
+  `pyproject.toml`, and the stale local `build/` directory was removed, so the
+  earlier duplicate-module collision no longer occurs. `mypy src` is the
+  canonical command and is clean.
+- **Benchmark:** `PYTHONPATH=src .venv/bin/python benchmarks/benchmark_pipeline.py
+  --sizes 100,1000,5000 --repeats 1` → exit 0. Six deterministic workloads
+  (100/1000/5000 × star/branching), all complete and untruncated, 10 paths,
+  10 findings, 0 known omitted candidates per workload. Largest star
+  workload: 343.711 ms end-to-end median, 73,996 KiB peak RSS,
+  55,786-byte report. Largest branching workload: 392.182 ms, 74,500 KiB,
+  98,337 bytes. Raw output in `/tmp/opencode/lattice-m11-bench-final.json`
+  (outside the repository).
+- **Scenarios:** `PYTHONPATH=src .venv/bin/python benchmarks/evaluate_scenarios.py`
+  → exit 0. Structural 9 TP / 0 FP / 0 FN; membership-context 8 / 0 / 0;
+  security-transition metrics remain `not_evaluable` because schema 1.0
+  intentionally implements no security-transition rules. These are agreement
+  with authored synthetic labels, not independent ground truth.
+- **Live ingest:** bloodHound CE ingest remains unverified; the `export` adapter
+  is still export-only and offline.
+- **Per-finding coverage:** this section records the remediation set as a whole.
+  P0 items LAT-AUD-001/002/005/014 and provenance item LAT-AUD-003 are explicitly
+  named as resolved. This repository does not contain a per-ID disposition table
+  for the remaining findings, so the external audit record must be attached or
+  the missing per-ID dispositions added before this checklist is used as release
+  evidence.
+- **Status:** P0 (LAT-AUD-001/002/005/014) and provenance (LAT-AUD-003)
+  resolved; remaining findings addressed or explicitly dispositioned. Milestone
+  1.1 is complete at engineering validation, subject to the residual risks and
+  the uncommitted working-tree state recorded in the final report. This does not
+  certify a release and does not by itself authorize Milestone 2.
+
+## Milestone 2 — JSON workspace and investigation lifecycle (2026-11-17)
+
+This section records completion and re-verification of the already-authorized
+Milestone 2 lifecycle work. It is a repository-environment check on CPython
+3.14.8, not a rerun of the historical five-version matrix. HEAD remained
+`6d88cc4514fe480d09bb4928f3e7bfc70b895c62`; all changes remain uncommitted
+working-tree changes and no commit, tag, push, publication, or deployment was
+performed. SQLite, a GUI/API server, and cloud/distributed storage remain out of
+scope.
+
+- **Recovery baseline:** the working tree was resumed rather than rebuilt. The
+  focused lifecycle file had 3 failing tests; the full suite was 359 passed, 3
+  failed, 1 skipped. All three failures were diagnostic of real behavior; no
+  assertion was weakened, skipped, or removed.
+- **Root causes fixed:** dataset resolution preferred an old snapshot directory
+  over the dataset name/ID (now dataset name/ID, then exact snapshot ID, then
+  snapshot directory); investigation creation appended both `created` and
+  `evidence_attached` for one association (initial attachment is now part of
+  creation, later explicit attachments still append `evidence_attached`); and
+  the failed-import rollback test patched `lifecycle.atomic_write` while the
+  command writes through its own `cli_module.atomic_write` binding (only the
+  test's monkeypatch target changed).
+- **Additional M2 consistency fixes:** `findings`, `show`, and `annotate` now
+  use the same dataset resolution as the rest of the lifecycle CLI; creating an
+  investigation with a dataset ID plus snapshot ID compares resolved dataset IDs
+  instead of a name against an ID; `doctor` reports registry snapshot directories
+  missing from `workspace.json`; the registry validates snapshot references in
+  both directions; and analysis-run documents have a separate 40 MiB read/write
+  cap (`MAX_RUN_BYTES`) while registry, dataset, and investigation records retain
+  the 4 MiB cap. Regressions were added for each fix, including a late import
+  failure and preservation of an existing snapshot.
+- **Lifecycle tests:** `.venv/bin/python -m pytest -q tests/test_lifecycle.py`
+  → **23 passed** in 0.57 s on the final rerun (1.58 s on the first run).
+- **Full suite:** `.venv/bin/python -m pytest -q` → **368 passed, 1 skipped**
+  (369 collected) in 1.84 s on the final rerun (3.79 s and 4.43 s on preceding
+  identical runs). The single skip is the pre-existing privileged device-node
+  test at `tests/test_security_regressions.py:939`.
+- **Quality checks:** `ruff check .` → `All checks passed!`;
+  `ruff format --check .` → `51 files already formatted`; `mypy src` →
+  `Success: no issues found in 17 source files`; `pip check` → `No broken
+  requirements found`; `git diff --check` → exit 0.
+- **`mypy .` note:** `mypy .` is not the release gate; it applies the strict
+  production configuration to tests and still reports pre-existing test
+  annotation errors. Generated `build/` and `dist/` trees are excluded in
+  `pyproject.toml`, and the stale local `build/` directory was removed, so the
+  earlier duplicate-module collision no longer occurs. `mypy src` remains the
+  canonical gate and is clean.
+- **Benchmark:** `PYTHONPATH=src .venv/bin/python
+  benchmarks/benchmark_pipeline.py --sizes 100,1000,5000 --repeats 3` → exit 0.
+  Six deterministic workloads (100/1000/5000 × star/branching), all complete and
+  untruncated, 10 paths, 10 findings, and 0 known omitted candidates per
+  workload. Largest star workload: 589.943 ms end-to-end median, 73,908 KiB peak
+  RSS; largest branching workload: 768.861 ms, 74,384 KiB. Raw output in
+  `/tmp/opencode/lattice-m2-benchmark.json` (outside the repository).
+- **Scenarios:** `PYTHONPATH=src .venv/bin/python
+  benchmarks/evaluate_scenarios.py` → exit 0. Structural 9 TP / 0 FP / 0 FN;
+  membership-context 8 / 0 / 0; security-transition metrics `not_evaluable`
+  because schema 1.0 implements no security-transition rules. These are
+  agreement with authored synthetic labels, not independent ground truth. Raw
+  output in `/tmp/opencode/lattice-m2-scenarios.json` (outside the repository).
+- **CLI/JSON smoke checks:** `lattice --version` reported 0.1.0; workspace,
+  dataset, snapshot, investigation, and analysis-run JSON validated against
+  schema 1.0; report schema 1.4; investigation schema 1.0 embeds the 1.4 report;
+  OpenGraph export produced 3 nodes and 1 edge. Malformed lifecycle input
+  produced bounded diagnostics and exit status 2 without a traceback.
+- **Security review:** workspace files are created owner-only and reopened with
+  permission checks; writes are atomic and do not follow symlinks or replace
+  non-regular destinations; evidence records and snapshots are content-addressed
+  and treated as immutable, so later dataset changes do not rewrite prior
+  evidence; provenance is recorded per dataset, snapshot, investigation, and
+  analysis run; rollback removes partially written import output on failure
+  (best-effort across files, not a cross-file transaction). Imported JSON is
+  parsed as data only and is never executed; the lifecycle code performs no
+  network I/O. Malformed, oversized, missing, and unknown-reference inputs are
+  rejected with bounded errors. These are behavioral checks, not a proof of
+  security.
+- **Compatibility impact:** existing subcommands and JSON schema versions remain
+  compatible; dataset resolution now favors an exact dataset name/ID over a
+  same-named snapshot directory, and lifecycle commands accept dataset IDs
+  consistently. New optional lifecycle records/commands are additive. No
+  dependency, Python-support, or on-disk format version change was introduced.
+- **Remaining limitations:** live BloodHound CE ingest remains unverified; the
+  lifecycle store is local JSON under a private workspace and has no
+  at-rest encryption, audit log, or multi-user authorization; import rollback is
+  best-effort; the scenario and benchmark results are synthetic and not
+  independent real-AD validation; and this record is not owner risk acceptance
+  or release approval.
+- **Status:** Milestone 2 lifecycle scope is complete at engineering validation.
+  Residual defects are limited to the documented limitations above. This does
+  not certify a release and does not begin or authorize Milestone 3.
+
+## Pre-commit hygiene re-verification (2026-12-14)
+
+This is a working-tree hygiene and re-verification pass before commit
+preparation. It used the repository `.venv` on CPython 3.14.10, which supersedes
+the CPython 3.14.8 environment recorded for earlier runs in this file. No
+commit, tag, push, publication, or deployment was performed.
+
+- **Tree audit:** the ignored stale `build/` directory was moved out of the
+  repository to `/tmp/opencode/lattice-precommit-quarantine/`. The unreferenced
+  root image `lattice-target-architecture-and-current-scope.jpeg` was also moved
+  there because its diagram is outdated and would misrepresent current scope.
+  Neither item is part of the proposed commits.
+- **Ignore coverage:** `.gitignore` already covers `build/`, `dist/`,
+  `.pytest_cache/`, all Python/tool caches, and virtual environments. Lifecycle
+  workspace data lives under the XDG data root outside the repository, so no
+  in-repository workspace ignore rule is required.
+- **mypy collision:** `pyproject.toml` now excludes generated `build/` and
+  `dist/` trees from mypy. `mypy .` no longer reports the duplicate module; it
+  still reports pre-existing test-annotation errors because it is not the
+  release gate. `mypy src` remains clean.
+- **Full suite:** `.venv/bin/python -m pytest -q` → **368 passed, 1 skipped**
+  (369 collected) in 1.73 s. The skip is the privileged device-node test at
+  `tests/test_security_regressions.py:939`.
+- **Quality checks:** `ruff check .` → `All checks passed!`;
+  `ruff format --check .` → `51 files already formatted`; `mypy src` →
+  `Success: no issues found in 17 source files`; `pip check` → `No broken
+  requirements found`; `git diff --check` → exit 0.
+- **Scenarios:** `.venv/bin/python benchmarks/evaluate_scenarios.py` → exit 0.
+  Structural 9 TP / 0 FP / 0 FN; membership-context 8 / 0 / 0;
+  security-transition metrics remain `not_evaluable`. These are synthetic-label
+  agreement results, not independent real-AD validation.
+- **Benchmark:** `PYTHONPATH=src .venv/bin/python
+  benchmarks/benchmark_pipeline.py --sizes 100,1000,5000 --repeats 3` → exit 0.
+  Six workloads, all complete and untruncated, 10 paths / 10 findings / 0 known
+  omitted candidates each, all reports within the output limit. Largest star:
+  296.485 ms end-to-end median, 74,100 KiB process peak RSS; largest branching:
+  313.649 ms, 74,672 KiB. Raw output in
+  `/tmp/opencode/lattice-precommit-benchmark.json` (outside the repository).
+  These are synthetic local measurements and are not directly comparable across
+  machines or runs.
+- **Commit state:** all changes remain uncommitted; commit grouping is awaiting
+  explicit approval. No Milestone 3 work was started.
