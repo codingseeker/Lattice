@@ -204,7 +204,7 @@ and the complete commit history.
 | LAT-AUD-006 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
 | LAT-AUD-007 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
 | LAT-AUD-008 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
-| LAT-AUD-009 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
+| LAT-AUD-009 | RESOLVED (Track C); AUDIT TEXT NEEDS AUDIT SOURCE | Track C global `--json` mode implemented in `e611b26` (`src/lattice/cli.py`, `src/lattice/cli_json.py`, `tests/test_track_c.py`). | Global `--json` CLI output mode is implemented and verified without altering human-readable defaults or exit codes. Original audit finding text is not in `docs/`, tests, or commit history (**NEEDS AUDIT SOURCE**). |
 | LAT-AUD-010 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
 | LAT-AUD-011 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
 | LAT-AUD-012 | NEEDS AUDIT SOURCE | None found in `docs/`, tests, or the full commit history. | No finding text or disposition exists here; cannot assign RESOLVED, DEFERRED, or ACCEPTED. |
@@ -583,5 +583,39 @@ CPython 3.14.10 and a fresh CPython 3.14.6 wheel environment.
 - **Limitations:** these tests use authored synthetic inputs, not a
   representative real-AD export. No new dependency, network behavior, database,
   service, or GUI was added.
-- **Commit state:** Track C changes remain uncommitted pending explicit
-  approval at the Track C gate. No tag or push was performed.
+- **Commit state:** Track C was approved, committed, and pushed as `e611b26`
+  (`feat: add global --json mode, linked comparisons, and investigation export bundles`)
+  on top of `f7de748`.
+
+## Release v0.2.0 readiness (2026-12-14)
+
+Release cut for `v0.2.0` following Milestone 3 (`2ece7f1`, `f7de748`, `e611b26`).
+Version updated from `0.1.0` to `0.2.0` in [pyproject.toml](../pyproject.toml)
+and [\_\_init\_\_.py](../src/lattice/__init__.py).
+
+### v0.2.0 verification gate
+
+- **Full suite:** `.venv/bin/python -m pytest -q` → **394 passed, 2 skipped**
+  (396 collected; environment-gated skips at
+  `tests/test_security_regressions.py:345` and `:939`).
+- **Quality checks:** `.venv/bin/ruff check .` → `All checks passed!`;
+  `.venv/bin/ruff format --check .` → `54 files already formatted`;
+  `.venv/bin/mypy src` → `Success: no issues found in 19 source files`;
+  `.venv/bin/pip check` → `No broken requirements found`; `git diff --check` →
+  exit 0.
+- **Scenarios:** `PYTHONPATH=src .venv/bin/python benchmarks/evaluate_scenarios.py`
+  → exit 0 (`lattice: "0.2.0"`). Structural 9 TP / 0 FP / 0 FN;
+  membership-context 8 / 0 / 0; security-transition metrics `not_evaluable`.
+- **Offline packaging smoke test:** `uv build --offline --out-dir
+  /tmp/lattice-v0.2.0-dist .` produced
+  `lattice_ad_analysis-0.2.0-py3-none-any.whl` (106,576 bytes, 19 package
+  modules + 5 dist-info files, no tests or fixtures) and
+  `lattice_ad_analysis-0.2.0.tar.gz` (157,696 bytes). Installed into a fresh
+  CPython 3.14.6 venv (`/tmp/lattice-v0.2.0-venv`); `uv pip check` reported all
+  14 packages compatible; `lattice --version` (`Lattice 0.2.0`), `lattice
+  --json --version`, `lattice validate`, and `lattice --json investigation
+  export` passed from `/tmp` outside the source tree. Build artifacts inside the
+  repository (`build/`, `dist/`, `src/*.egg-info`) were removed.
+- **Commit state:** `v0.2.0` release bump changes remain uncommitted pending
+  explicit release-gate approval (`chore: release v0.2.0` and annotated tag
+  `v0.2.0`).
