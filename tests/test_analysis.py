@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 import networkx as nx
@@ -23,7 +24,7 @@ from lattice.input import validate_value
 
 
 def _graph(
-    edges: list[tuple[str, str, str, dict[str, str] | None]],
+    edges: Sequence[tuple[str, str, str, dict[str, str] | None]],
     *,
     extra_nodes: tuple[str, ...] = (),
 ) -> nx.MultiDiGraph[str, dict[str, object], dict[str, object]]:

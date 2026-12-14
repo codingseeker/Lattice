@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from lattice.analysis import analyze_paths
+from lattice.analysis import AnalysisResult, analyze_paths
 from lattice.cli import app
 from lattice.graph import build_graph
 from lattice.input import validate_value
 from lattice.investigation import build_investigation_report, serialize_investigation
+from lattice.models import DirectoryDataset
+from lattice.reporting import ReportSizeError
 
 
-def _dataset(*, parallel: int = 1, with_unrelated: bool = False, provenance: bool = True):
+def _dataset(
+    *, parallel: int = 1, with_unrelated: bool = False, provenance: bool = True
+) -> DirectoryDataset:
     objects = [
         {"id": "U", "type": "user"},
         {"id": "M", "type": "group"},
@@ -22,9 +27,9 @@ def _dataset(*, parallel: int = 1, with_unrelated: bool = False, provenance: boo
         {"id": "G2", "type": "group"},
         {"id": "G3", "type": "group"},
     ]
-    relationships = []
+    relationships: list[dict[str, object]] = []
     for index in range(parallel):
-        record = {
+        record: dict[str, object] = {
             "id": f"R{index:02d}",
             "source_id": "U",
             "target_id": "M",
@@ -55,8 +60,20 @@ def _dataset(*, parallel: int = 1, with_unrelated: bool = False, provenance: boo
     return result.data
 
 
-def _run(dataset, targets: list[str], **options):
-    return analyze_paths(build_graph(dataset), "U", targets, **options)
+def _run(
+    dataset: DirectoryDataset,
+    targets: list[str],
+    *,
+    max_paths: int = 100,
+    max_expansions: int = 100_000,
+) -> AnalysisResult:
+    return analyze_paths(
+        build_graph(dataset),
+        "U",
+        targets,
+        max_paths=max_paths,
+        max_expansions=max_expansions,
+    )
 
 
 def test_cases_group_shared_evidence_but_not_unrelated_findings_deterministically() -> None:
@@ -168,8 +185,8 @@ def test_remediation_hypothesis_count_has_a_fixed_resource_bound() -> None:
     assert any("2 additional" in note for note in report["remediation_notes"])
 
 
-def test_investigate_cli_produces_versioned_deterministic_report(tmp_path) -> None:
-    fixture = __import__("pathlib").Path(__file__).parents[1] / "fixtures/synthetic/valid.json"
+def test_investigate_cli_produces_versioned_deterministic_report(tmp_path: Path) -> None:
+    fixture = Path(__file__).parents[1] / "fixtures/synthetic/valid.json"
     runner = CliRunner()
     args = [
         "investigate",
@@ -194,7 +211,7 @@ def test_investigate_cli_produces_versioned_deterministic_report(tmp_path) -> No
     assert invalid.exit_code == 2
 
 
-def _warning_input(tmp_path):
+def _warning_input(tmp_path: Path) -> Path:
     value = {
         "schema_version": "1.0",
         "objects": [
@@ -211,7 +228,7 @@ def _warning_input(tmp_path):
     return input_path
 
 
-def test_investigate_warnings_do_not_corrupt_json_stdout(tmp_path) -> None:
+def test_investigate_warnings_do_not_corrupt_json_stdout(tmp_path: Path) -> None:
     runner = CliRunner()
     input_path = _warning_input(tmp_path)
     args = ["investigate", str(input_path), "--source", "S", "--target", "T"]
@@ -235,7 +252,7 @@ def test_investigate_warnings_do_not_corrupt_json_stdout(tmp_path) -> None:
     assert payload["investigation_schema_version"] == "1.0"
 
 
-def test_investigate_invalid_input_writes_no_json_stdout(tmp_path) -> None:
+def test_investigate_invalid_input_writes_no_json_stdout(tmp_path: Path) -> None:
     input_path = tmp_path / "malformed.json"
     input_path.write_text("{", encoding="utf-8")
 
@@ -254,5 +271,5 @@ def test_investigation_output_limit_is_enforced(monkeypatch: pytest.MonkeyPatch)
     dataset = _dataset()
     report = build_investigation_report(dataset, _run(dataset, ["G1"]))
     monkeypatch.setattr(investigation_module, "MAX_REPORT_BYTES", 1)
-    with pytest.raises(investigation_module.ReportSizeError, match="output limit"):
+    with pytest.raises(ReportSizeError, match="output limit"):
         serialize_investigation(report)

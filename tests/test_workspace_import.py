@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import zipfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -12,10 +13,12 @@ from typer.testing import CliRunner
 import lattice.cli as cli_module
 from lattice.cli import app
 from lattice.sharphound import SharpHoundError, import_collection
-from lattice.workspace import WorkspaceError, initialize, workspace_path
+from lattice.workspace import WorkspaceError, atomic_write, initialize, workspace_path
 
 
-def _category(path: Path, kind: str, records: list[dict[str, object]], *, version: int = 5) -> Path:
+def _category(
+    path: Path, kind: str, records: Sequence[Mapping[str, object]], *, version: int = 5
+) -> Path:
     path.write_text(
         json.dumps(
             {
@@ -33,7 +36,7 @@ def _category(path: Path, kind: str, records: list[dict[str, object]], *, versio
 
 
 def _synthetic_records() -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    users = [
+    users: list[dict[str, object]] = [
         {
             "ObjectIdentifier": "S-1-5-21-100-200-300-1001",
             "ObjectType": "user",
@@ -46,7 +49,7 @@ def _synthetic_records() -> tuple[list[dict[str, object]], list[dict[str, object
             },
         }
     ]
-    groups = [
+    groups: list[dict[str, object]] = [
         {
             "ObjectIdentifier": "S-1-5-21-100-200-300-512",
             "ObjectType": "group",
@@ -140,6 +143,7 @@ def test_import_normalizes_membership_and_never_persists_secret_attributes(tmp_p
     assert "inherited=false" in (permission.provenance.source or "")
     assert write_permission.type.value == "generic_write"
     assert dacl_permission.type.value == "write_dacl"
+    assert dacl_permission.provenance is not None
     assert "inherited=true" in (dacl_permission.provenance.source or "")
     assert result.metadata["categories"] == "groups,users"
     assert result.metadata["unsupported_fields"] >= 3
@@ -645,7 +649,7 @@ def test_failed_import_removes_partial_dataset_and_keeps_index_unchanged(
         monkeypatch.setenv(key, str(tmp_path / key))
     initialize()
     source = _category(tmp_path / "partial_users.json", "users", _synthetic_records()[0])
-    original = cli_module.atomic_write
+    original = atomic_write
 
     def fail_collection_metadata(path: Path, value: object) -> None:
         if path.name == "collection.json":

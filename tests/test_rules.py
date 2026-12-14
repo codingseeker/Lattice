@@ -1,6 +1,7 @@
 """Synthetic tests for the small, versioned AD membership rule catalogue."""
 
 import json
+from pathlib import Path
 
 from typer.testing import CliRunner
 
@@ -219,29 +220,30 @@ def test_all_extended_rights_rule_does_not_infer_specific_effective_right() -> N
 def test_dcsync_requires_both_typed_rights_for_same_principal_and_domain() -> None:
     principal = "S-1-5-21-100-200-300-1001"
     domain = "S-1-5-21-100-200-300"
-    raw = {
+    relationships: list[dict[str, object]] = [
+        {
+            "id": "SYN-GET-CHANGES",
+            "source_id": principal,
+            "target_id": domain,
+            "type": "dcsync_get_changes",
+            "provenance": {"source_record_id": "ACE-1", "source": "synthetic"},
+        },
+        {
+            "id": "SYN-GET-CHANGES-ALL",
+            "source_id": principal,
+            "target_id": domain,
+            "type": "dcsync_get_changes_all",
+            "provenance": {"source_record_id": "ACE-2", "source": "synthetic"},
+        },
+    ]
+    raw: dict[str, object] = {
         "schema_version": "1.0",
         "objects": [
             {"id": principal, "type": "user", "name": "Synthetic Replication Principal"},
             {"id": domain, "type": "domain", "name": "example.test"},
             {"id": "SYN-OTHER-PRINCIPAL", "type": "group"},
         ],
-        "relationships": [
-            {
-                "id": "SYN-GET-CHANGES",
-                "source_id": principal,
-                "target_id": domain,
-                "type": "dcsync_get_changes",
-                "provenance": {"source_record_id": "ACE-1", "source": "synthetic"},
-            },
-            {
-                "id": "SYN-GET-CHANGES-ALL",
-                "source_id": principal,
-                "target_id": domain,
-                "type": "dcsync_get_changes_all",
-                "provenance": {"source_record_id": "ACE-2", "source": "synthetic"},
-            },
-        ],
+        "relationships": relationships,
     }
     validation = validate_value(raw)
     assert validation.valid and validation.data is not None
@@ -265,12 +267,12 @@ def test_dcsync_requires_both_typed_rights_for_same_principal_and_domain() -> No
     assert "do not establish effective replication" in finding.explanation
     assert any("both rights pass" in item for item in finding.unverified_conditions)
 
-    raw["relationships"].pop()
+    relationships.pop()
     one_right = validate_value(raw)
     assert one_right.valid and one_right.data is not None
     assert evaluate_dcsync_permissions(one_right.data) == ()
 
-    raw["relationships"].append(
+    relationships.append(
         {
             "id": "SYN-OTHER-PRINCIPAL-GET-CHANGES-ALL",
             "source_id": "SYN-OTHER-PRINCIPAL",
@@ -440,7 +442,7 @@ def test_rule_catalogue_has_unique_ids_and_complete_qualification_metadata() -> 
         assert rule.reference.startswith("https://")
 
 
-def test_group_session_is_retained_but_outside_session_rule_scope(tmp_path) -> None:
+def test_group_session_is_retained_but_outside_session_rule_scope(tmp_path: Path) -> None:
     group, computer = "SYN-GROUP-SESSION", "SYN-COMPUTER-SESSION"
     raw = {
         "schema_version": "1.0",
@@ -492,7 +494,7 @@ def test_group_session_is_retained_but_outside_session_rule_scope(tmp_path) -> N
     assert "no computer-relationship finding was generated" in result.output
 
 
-def test_nested_privileged_membership_reports_the_full_evidence_chain(tmp_path) -> None:
+def test_nested_privileged_membership_reports_the_full_evidence_chain(tmp_path: Path) -> None:
     raw = _dataset().model_dump(mode="json")
     member_id = raw["objects"][0]["id"]
     nested_group = "SYN-NESTED-EVIDENCE-GROUP"
@@ -521,7 +523,7 @@ def test_nested_privileged_membership_reports_the_full_evidence_chain(tmp_path) 
     assert "evidence=SYN-USER-IN-NESTED-EVIDENCE,SYN-NESTED-EVIDENCE-IN-ADMIN" in result.output
 
 
-def test_analyze_reports_unconstrained_delegation_property_findings(tmp_path) -> None:
+def test_analyze_reports_unconstrained_delegation_property_findings(tmp_path: Path) -> None:
     user, group = "SYN-DELEGATED-USER", "SYN-DELEGATED-GROUP"
     raw = {
         "schema_version": "1.0",

@@ -12,7 +12,7 @@ import lattice.cli as cli_module
 import lattice.lifecycle as lifecycle
 from lattice.cli import app
 from lattice.input import validate_value
-from lattice.workspace import initialize, workspace_path
+from lattice.workspace import atomic_write, initialize, workspace_path
 
 USER_ID = "S-1-5-21-100-200-300-1001"
 GROUP_ID = "S-1-5-21-100-200-300-512"
@@ -79,7 +79,7 @@ def _dataset_id(runner: CliRunner, name: str) -> str:
     listed = runner.invoke(app, ["dataset", "list", "--json"])
     assert listed.exit_code == 0, listed.output
     datasets = json.loads(listed.stdout)["datasets"]
-    return next(item["dataset_id"] for item in datasets if item["name"] == name)
+    return str(next(item["dataset_id"] for item in datasets if item["name"] == name))
 
 
 def test_import_registers_dataset_and_snapshot_with_stable_ids(
@@ -493,7 +493,7 @@ def test_failed_run_write_leaves_no_partial_record(
 ) -> None:
     runner, root = _workspace(tmp_path, monkeypatch)
     assert runner.invoke(app, ["import", str(_collection(tmp_path))]).exit_code == 0
-    original = lifecycle.atomic_write
+    original = atomic_write
 
     def fail_run_write(path: Path, value: object) -> None:
         if path.parent.name == "runs":
@@ -528,7 +528,7 @@ def test_failed_import_rolls_back_registry_and_index(
     runner, root = _workspace(tmp_path, monkeypatch)
     # The import command writes dataset.json and collection.json through its own
     # workspace-writer binding before registering the snapshot in lifecycle.
-    original = cli_module.atomic_write
+    original = atomic_write
 
     def fail_collection(path: Path, value: object) -> None:
         if path.name == "collection.json":
@@ -550,7 +550,7 @@ def test_failed_workspace_index_write_rolls_back_registered_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runner, root = _workspace(tmp_path, monkeypatch)
-    original = cli_module.atomic_write
+    original = atomic_write
 
     def fail_index(path: Path, value: object) -> None:
         if path.name == "workspace.json":
@@ -575,7 +575,7 @@ def test_failed_second_snapshot_preserves_existing_snapshot(
     assert runner.invoke(app, ["import", str(_collection(tmp_path, "first.zip"))]).exit_code == 0
     registry_before = json.loads((root / "registry.json").read_text())
 
-    original = cli_module.atomic_write
+    original = atomic_write
 
     def fail_index(path: Path, value: object) -> None:
         if path.name == "workspace.json":

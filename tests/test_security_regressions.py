@@ -9,6 +9,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import secrets
 import socket
 import stat
 import tempfile
@@ -470,7 +471,7 @@ def test_descriptor_relative_replacement_uses_private_staging(
             dst_dir_fd=dst_dir_fd,
         )
 
-    monkeypatch.setattr(reporting.os, "replace", inspect_replace)
+    monkeypatch.setattr(os, "replace", inspect_replace)
     write_report_content("replacement\n", destination, overwrite=True)
 
     assert destination.read_text(encoding="utf-8") == "replacement\n"
@@ -515,7 +516,7 @@ def test_descriptor_relative_creation_uses_private_staging(
             dst_dir_fd=dst_dir_fd,
         )
 
-    monkeypatch.setattr(reporting.os, "link", inspect_link)
+    monkeypatch.setattr(os, "link", inspect_link)
     write_report_content("created\n", destination)
 
     assert destination.read_text(encoding="utf-8") == "created\n"
@@ -535,7 +536,7 @@ def test_precreated_staging_entry_is_refused_without_following(
     outside = tmp_path / "outside"
     outside.mkdir()
     fixed_name = "a" * 24
-    monkeypatch.setattr(reporting.secrets, "token_hex", lambda _size: fixed_name)
+    monkeypatch.setattr(secrets, "token_hex", lambda _size: fixed_name)
     staging_entry = tmp_path / f".lattice-report-{fixed_name}"
     if kind == "symlink":
         staging_entry.symlink_to(outside, target_is_directory=True)
@@ -573,7 +574,7 @@ def test_staging_directory_replaced_by_symlink_before_open_is_refused(
             os.rmdir(moved, dir_fd=dir_fd)
             swapped.append(path)
 
-    monkeypatch.setattr(reporting.os, "mkdir", attacking_mkdir)
+    monkeypatch.setattr(os, "mkdir", attacking_mkdir)
 
     with pytest.raises(ReportWriteError):
         write_report_content("report\n", tmp_path / "report.txt")
@@ -595,7 +596,7 @@ def test_descriptor_writer_cleans_staging_after_success_and_failure(
     def fail_replace(*args: object, **kwargs: object) -> None:
         raise OSError("simulated replacement failure")
 
-    monkeypatch.setattr(reporting.os, "replace", fail_replace)
+    monkeypatch.setattr(os, "replace", fail_replace)
     with pytest.raises(ReportWriteError, match="simulated replacement failure"):
         write_report_content("replacement\n", destination, overwrite=True)
 
@@ -622,7 +623,7 @@ def test_early_staging_open_failure_does_not_remove_substituted_entry(
             substituted.append(path)
         return real_open(path, flags, mode, dir_fd=dir_fd)
 
-    monkeypatch.setattr(reporting.os, "open", substituting_open)
+    monkeypatch.setattr(os, "open", substituting_open)
 
     with pytest.raises(ReportWriteError, match="could not write output file"):
         write_report_content("report\n", destination)
@@ -656,7 +657,7 @@ def test_staging_verification_failure_does_not_remove_substituted_entry(
             opened.append(descriptor)
         return descriptor
 
-    monkeypatch.setattr(reporting.os, "open", substituting_open)
+    monkeypatch.setattr(os, "open", substituting_open)
 
     with pytest.raises(ReportWriteError, match="group or other permissions"):
         write_report_content("report\n", destination)
@@ -678,7 +679,7 @@ def test_staging_ownership_verification_failure_preserves_foreign_directory(
     _require_descriptor_publication()
     destination = tmp_path / "report.txt"
     real_euid = os.geteuid()
-    monkeypatch.setattr(reporting.os, "geteuid", lambda: real_euid + 1)
+    monkeypatch.setattr(os, "geteuid", lambda: real_euid + 1)
 
     with pytest.raises(ReportWriteError, match="owned by another user"):
         write_report_content("report\n", destination)
@@ -706,7 +707,7 @@ def test_pre_identity_staging_substitution_is_not_removed(
     substituted: list[str] = []
     rmdir_calls: list[str] = []
 
-    monkeypatch.setattr(reporting.os, "geteuid", lambda: real_euid + 1)
+    monkeypatch.setattr(os, "geteuid", lambda: real_euid + 1)
 
     def substituting_stat(
         path: str, *, dir_fd: int | None = None, follow_symlinks: bool = True
@@ -727,8 +728,8 @@ def test_pre_identity_staging_substitution_is_not_removed(
         rmdir_calls.append(path)
         real_rmdir(path, dir_fd=dir_fd)
 
-    monkeypatch.setattr(reporting.os, "stat", substituting_stat)
-    monkeypatch.setattr(reporting.os, "rmdir", tracking_rmdir)
+    monkeypatch.setattr(os, "stat", substituting_stat)
+    monkeypatch.setattr(os, "rmdir", tracking_rmdir)
 
     with pytest.raises(ReportWriteError, match="owned by another user"):
         write_report_content("report\n", destination)
@@ -753,7 +754,7 @@ def test_staging_sync_failure_preserves_destination_and_cleans_up(
     def fail_fsync(fd: int) -> None:
         raise OSError("simulated fsync failure")
 
-    monkeypatch.setattr(reporting.os, "fsync", fail_fsync)
+    monkeypatch.setattr(os, "fsync", fail_fsync)
 
     with pytest.raises(ReportWriteError, match="simulated fsync failure"):
         write_report_content("replacement\n", destination, overwrite=True)
@@ -776,9 +777,9 @@ def test_cleanup_failure_does_not_mask_the_original_error(
     def fail_cleanup(*args: object, **kwargs: object) -> None:
         raise OSError("simulated cleanup failure")
 
-    monkeypatch.setattr(reporting.os, "fsync", fail_sync)
-    monkeypatch.setattr(reporting.os, "unlink", fail_cleanup)
-    monkeypatch.setattr(reporting.os, "rmdir", fail_cleanup)
+    monkeypatch.setattr(os, "fsync", fail_sync)
+    monkeypatch.setattr(os, "unlink", fail_cleanup)
+    monkeypatch.setattr(os, "rmdir", fail_cleanup)
 
     with pytest.raises(ReportWriteError, match="simulated sync failure"):
         write_report_content("replacement\n", destination, overwrite=True)
@@ -821,7 +822,7 @@ def test_overwrite_creates_new_file_in_untrusted_directory_via_link(
             dst_dir_fd=dst_dir_fd,
         )
 
-    monkeypatch.setattr(reporting.os, "link", racing_link)
+    monkeypatch.setattr(os, "link", racing_link)
     try:
         with pytest.raises(ReportWriteError, match="already exists"):
             write_report_content("intended\n", destination, overwrite=True)
@@ -902,7 +903,7 @@ def test_non_overwrite_does_not_replace_a_concurrently_created_destination(
             dst_dir_fd=dst_dir_fd,
         )
 
-    monkeypatch.setattr(reporting.os, "link", racing_link)
+    monkeypatch.setattr(os, "link", racing_link)
     with pytest.raises(ReportWriteError, match="already exists"):
         write_report_content("intended\n", destination)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from lattice.interop import (
     build_opengraph_export,
     serialize_opengraph_export,
 )
+from lattice.models import DirectoryDataset
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "synthetic"
 runner = CliRunner()
@@ -25,10 +27,10 @@ runner = CliRunner()
 
 def _dataset(
     *,
-    objects: list[dict[str, object]] | None = None,
-    relationships: list[dict[str, object]] | None = None,
+    objects: Sequence[Mapping[str, object]] | None = None,
+    relationships: Sequence[Mapping[str, object]] | None = None,
     metadata: dict[str, object] | None = None,
-):
+) -> DirectoryDataset:
     value = {
         "schema_version": "1.0",
         "metadata": metadata

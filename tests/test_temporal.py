@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
@@ -11,16 +13,18 @@ from typer.testing import CliRunner
 import lattice.temporal as temporal
 from lattice.cli import app
 from lattice.input import validate_value
+from lattice.models import DirectoryDataset
+from lattice.reporting import ReportSizeError
 from lattice.temporal import SnapshotComparisonError, compare_snapshots, serialize_comparison
 
 
 def _dataset(
     *,
-    objects: list[dict[str, object]] | None = None,
-    relationships: list[dict[str, object]] | None = None,
+    objects: Sequence[Mapping[str, object]] | None = None,
+    relationships: Sequence[Mapping[str, object]] | None = None,
     metadata: dict[str, object] | None = None,
     schema_version: str = "1.0",
-):
+) -> DirectoryDataset:
     value = {
         "schema_version": schema_version,
         "metadata": metadata or {},
@@ -58,8 +62,25 @@ def _meta(snapshot_id: str, *, complete: bool = True) -> dict[str, object]:
     }
 
 
-def _compare(before, after, **options):
-    return compare_snapshots(before, after, source_id="U", target_ids=["G"], **options)
+def _compare(
+    before: DirectoryDataset,
+    after: DirectoryDataset,
+    *,
+    mode: str = "structural",
+    max_path_length: int = 8,
+    max_paths: int = 100,
+    max_expansions: int = 100_000,
+) -> dict[str, Any]:
+    return compare_snapshots(
+        before,
+        after,
+        source_id="U",
+        target_ids=["G"],
+        mode=mode,
+        max_path_length=max_path_length,
+        max_paths=max_paths,
+        max_expansions=max_expansions,
+    )
 
 
 def test_identical_snapshots_are_deterministic_and_keep_existing_report_schema() -> None:
@@ -389,12 +410,12 @@ def test_malformed_snapshot_metadata_and_output_bound_fail_safely(
     with pytest.raises(SnapshotComparisonError, match="ISO 8601"):
         _compare(dataset, dataset)
     monkeypatch.setattr(temporal, "MAX_REPORT_BYTES", 1)
-    with pytest.raises(temporal.ReportSizeError, match="output limit"):
+    with pytest.raises(ReportSizeError, match="output limit"):
         serialize_comparison({"small": "report"})
 
 
-def test_compare_cli_accepts_existing_input_and_rejects_malformed_input(tmp_path) -> None:
-    fixture = __import__("pathlib").Path(__file__).parents[1] / "fixtures/synthetic/valid.json"
+def test_compare_cli_accepts_existing_input_and_rejects_malformed_input(tmp_path: Path) -> None:
+    fixture = Path(__file__).parents[1] / "fixtures/synthetic/valid.json"
     runner = CliRunner()
     result = runner.invoke(
         app,
@@ -454,7 +475,7 @@ def test_compare_cli_accepts_existing_input_and_rejects_malformed_input(tmp_path
     assert invalid.exit_code == 2
 
 
-def test_compare_warnings_do_not_corrupt_json_stdout(tmp_path) -> None:
+def test_compare_warnings_do_not_corrupt_json_stdout(tmp_path: Path) -> None:
     value = {
         "schema_version": "1.0",
         "objects": [

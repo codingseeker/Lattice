@@ -9,7 +9,7 @@ import pytest
 from typer.testing import CliRunner
 
 import lattice.reporting as reporting_module
-from lattice.analysis import AnalysisError, AnalysisMode, analyze_paths
+from lattice.analysis import AnalysisError, AnalysisMode, AnalysisResult, analyze_paths
 from lattice.cli import app
 from lattice.findings import (
     Confidence,
@@ -21,6 +21,7 @@ from lattice.findings import (
 )
 from lattice.graph import build_graph
 from lattice.input import parse_file, validate_value
+from lattice.models import DirectoryDataset
 from lattice.reporting import (
     ReportSizeError,
     ReportWriteError,
@@ -38,7 +39,7 @@ from lattice.reporting import (
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "synthetic" / "valid.json"
 
 
-def _dataset(*, add_alternate_path: bool = False):
+def _dataset(*, add_alternate_path: bool = False) -> DirectoryDataset:
     objects = [
         {"id": "SYN-U1", "type": "user", "name": "Avery Example"},
         {"id": "SYN-G1", "type": "group", "name": "Research Readers"},
@@ -83,8 +84,25 @@ def _dataset(*, add_alternate_path: bool = False):
     return parsed.data
 
 
-def _result(dataset, *, source: str = "SYN-U1", target: str = "SYN-G1", **options):
-    return analyze_paths(build_graph(dataset), source, [target], **options)
+def _result(
+    dataset: DirectoryDataset,
+    *,
+    source: str = "SYN-U1",
+    target: str = "SYN-G1",
+    mode: str | AnalysisMode = AnalysisMode.STRUCTURAL,
+    max_path_length: int = 8,
+    max_paths: int = 100,
+    max_expansions: int = 100_000,
+) -> AnalysisResult:
+    return analyze_paths(
+        build_graph(dataset),
+        source,
+        [target],
+        mode=mode,
+        max_path_length=max_path_length,
+        max_paths=max_paths,
+        max_expansions=max_expansions,
+    )
 
 
 def test_finding_carries_path_relationship_provenance_and_attribution() -> None:
@@ -497,7 +515,7 @@ def test_report_writer_errors_cleanly_for_missing_directory_and_write_failure(
     with pytest.raises(ReportWriteError, match="could not write output file"):
         write_report_content("body", tmp_path / "missing" / "report.txt")
 
-    def fail_link(*args, **kwargs):
+    def fail_link(*args: object, **kwargs: object) -> None:
         raise OSError("simulated filesystem failure")
 
     monkeypatch.setattr("lattice.reporting.os.link", fail_link)

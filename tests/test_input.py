@@ -441,7 +441,7 @@ def test_unexpected_json_value_error_is_not_reported_as_numeric_limit(
     def explode(*args: object, **kwargs: object) -> object:
         raise ValueError("unexpected parser failure")
 
-    monkeypatch.setattr(input_module.json, "loads", explode)
+    monkeypatch.setattr(json, "loads", explode)
     with pytest.raises(ValueError, match="unexpected parser failure"):
         parse_text('{"schema_version":"1.0","objects":[],"relationships":[]}')
 
@@ -818,7 +818,7 @@ def test_stdin_read_failure_returns_a_controlled_diagnostic(
         def read(self, size: int) -> bytes:
             raise OSError("simulated stdin read failure")
 
-    monkeypatch.setattr(input_module.sys, "stdin", _BrokenStdin())
+    monkeypatch.setattr(sys, "stdin", _BrokenStdin())
 
     result = input_module.parse_stdin()
 
@@ -839,7 +839,7 @@ def test_stdin_read_is_bounded_for_an_endless_stream(
             return b"x" * size
 
     monkeypatch.setattr(input_module, "MAX_INPUT_BYTES", 8)
-    monkeypatch.setattr(input_module.sys, "stdin", _EndlessStdin())
+    monkeypatch.setattr(sys, "stdin", _EndlessStdin())
 
     result = input_module.parse_stdin()
 
