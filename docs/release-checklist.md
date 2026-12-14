@@ -616,6 +616,90 @@ and [\_\_init\_\_.py](../src/lattice/__init__.py).
   --json --version`, `lattice validate`, and `lattice --json investigation
   export` passed from `/tmp` outside the source tree. Build artifacts inside the
   repository (`build/`, `dist/`, `src/*.egg-info`) were removed.
-- **Commit state:** `v0.2.0` release bump changes remain uncommitted pending
-  explicit release-gate approval (`chore: release v0.2.0` and annotated tag
-  `v0.2.0`).
+- **Commit state:** `v0.2.0` release bump committed and tagged (`chore: release
+  v0.2.0`, tag `v0.2.0` at `8969278`).
+
+## Milestone 4 verification (post-v0.2.0)
+
+- **Offline bundle verification:** `verify_investigation_bundle()` added in
+  [bundle.py](../src/lattice/bundle.py) and exposed via
+  `lattice investigation verify-bundle <BUNDLE_PATH> [--workspace]` in
+  [cli.py](../src/lattice/cli.py), supporting both human-readable and global
+  `--json` output (exit `0` on valid, exit `2` on invalid) with read-only
+  bounded checks, non-finite number rejection, section validation, internal
+  reference consistency checks, and optional `--workspace` SHA-256 snapshot
+  digest verification. Documented in [lifecycle.md](lifecycle.md).
+- **Strict typing parity across tests:** resolved all pre-existing strict-mode
+  `mypy` errors in `tests/` while preserving `[tool.mypy]` `strict = true`
+  without blanket ignores or relaxed assertions.
+- **Commit state:** committed on `main` (`a297173` and `6f3757f`).
+
+## Milestone 5 verification (Conservative primary-group semantics & CI strict lock)
+
+- **CI strict-typing lock:** updated `.github/workflows/ci.yml` from `mypy src`
+  to `mypy src tests` so strict typing parity is gated continuously in CI.
+- **Primary-group membership:** added `RelationshipType.PRIMARY_GROUP`
+  (`primary_group`) in [models.py](../src/lattice/models.py), SharpHound
+  `PrimaryGroupSID` normalization in [sharphound.py](../src/lattice/sharphound.py)
+  (fail-closed on malformed/non-string or conflicting values via
+  `invalid_records`), and versioned rule
+  `LATTICE-AD-PRIMARY-GROUP-PRIV-001` (`v1.0`) in [rules.py](../src/lattice/rules.py)
+  and [findings.py](../src/lattice/findings.py) surfacing direct/transitive
+  primary-group privilege reach with explicit provenance and limitations.
+- **Scenario & docs updates:** expanded `fixtures/scenarios/catalog.json`,
+  `tests/test_scenarios.py`, `tests/test_rules.py`, `tests/test_workspace_import.py`,
+  [relationship-semantics.md](relationship-semantics.md), and
+  [data-model.md](data-model.md).
+
+## Release v0.3.0 readiness & Milestone 6 verification (2026-12-14)
+
+Version updated from `0.2.0` to `0.3.0` in [pyproject.toml](../pyproject.toml)
+and [\_\_init\_\_.py](../src/lattice/__init__.py).
+
+### Synthetic SharpHound corpus validation
+
+- Added `tests/test_sharphound_corpus.py` exercising multi-file synthetic
+  SharpHound v6 ZIP exports with UTF-8 BOM headers, empty `"data": []` category
+  files, partial category sets, mixed-case SIDs/UPNs/`ObjectType`/`RightName`,
+  missing optional fields, explicit JSON `null` optional lists (`Members`,
+  `Results`, `AllowedToDelegate`, `AllowedToAct`, `Aces`), unresolved SID
+  placeholders, `invalid_records` accounting, and multi-snapshot drift
+  (`compare --investigation` -> `annotate` -> `investigation export` ->
+  `investigation verify-bundle --workspace`).
+- Fixed ingest edge cases discovered in `src/lattice/sharphound.py` (UTF-8 BOM
+  decoding via `utf-8-sig`, `None` optional list normalization matching `Members`,
+  and strict identifier sanitization across object/member/delegation/ACE
+  principals) and documented the verified synthetic corpus quirks cleanly in
+  [hardening.md](hardening.md).
+
+### v0.3.0 verification gate
+
+- **Full suite:** `.venv/bin/python -m pytest -q` → **405 passed, 2 skipped**
+  (407 collected; environment-gated skips at
+  `tests/test_security_regressions.py:346` and `:940`).
+- **Quality checks:** `.venv/bin/ruff check .` → `All checks passed!`;
+  `.venv/bin/ruff format --check .` → `55 files already formatted`;
+  `.venv/bin/mypy src tests` → `Success: no issues found in 36 source files`;
+  `.venv/bin/pip check` → `No broken requirements found.`; `git diff --check`
+  → exit `0`.
+- **Scenarios & benchmark:** `PYTHONPATH=src .venv/bin/python benchmarks/evaluate_scenarios.py`
+  → exit `0` (`lattice: "0.3.0"`, structural `12 TP / 0 FP / 0 FN`,
+  membership-context `8 TP / 0 FP / 0 FN`, security-transition metrics
+  `not_evaluable`);
+  `PYTHONPATH=src .venv/bin/python benchmarks/benchmark_pipeline.py --sizes 100,1000 --repeats 2`
+  → exit `0` (`14.551 ms` at size 100, `143.927 ms` end-to-end at size 1000).
+- **Offline packaging smoke test:** `uv build --offline --out-dir
+  /tmp/lattice-v0.3.0-dist .` built
+  `lattice_ad_analysis-0.3.0-py3-none-any.whl` (112,968 bytes, 19 package
+  modules + 5 dist-info files) and `lattice_ad_analysis-0.3.0.tar.gz` (170,568
+  bytes). Installed into a fresh CPython 3.14.6 venv (`/tmp/lattice-v0.3.0-venv`);
+  `uv pip check` reported all 14 packages compatible; outside the source tree in
+  `/tmp/lattice-v0.3.0-smoke`, `lattice --version` (`Lattice 0.3.0`),
+  `lattice --json --version`, `lattice validate`, `lattice --json init`,
+  `lattice --json import`, `lattice --json findings`,
+  `lattice --json investigation create`, `lattice --json investigation export`,
+  and `lattice --json investigation verify-bundle --workspace` all exited `0`.
+  Repository `build/`, `dist/`, and `src/*.egg-info` artifacts were cleaned up.
+- **Commit state:** Milestone 5 and Milestone 6 / `v0.3.0` changes remain
+  uncommitted in the working tree for manual `git add` / `commit` / `tag` /
+  `push`.

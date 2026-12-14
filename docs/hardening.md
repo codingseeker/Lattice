@@ -69,12 +69,21 @@ with the `unsupported_input_type` diagnostic before their contents are read.
   counted and skipped instead of being coerced to the filename category; and a
   record whose type conflicts with an established object type contributes no
   memberships, ACEs, computer relationships, or delegation edges. Malformed
-  optional `Properties`, `Members`, ACE, computer-relationship, delegation, or
-  display-name values are counted in `invalid_records` and their evidence is
-  omitted; they are never truncated, guessed, or silently converted. The
-  `inspect` command labels the count as records/entries skipped so the
-  distinction is visible to the operator. This is bounded data-quality
-  reporting, not a claim that every real-world SharpHound variant is supported.
+  optional `Properties`, `Members`, `PrimaryGroupSID`, ACE, computer-relationship,
+  delegation, or display-name values (including whitespace-only or control-char
+  identifiers) are counted in `invalid_records` and their evidence is omitted;
+  they are never truncated, guessed, or silently converted.
+- Verified real-world SharpHound export quirks handled cleanly under synthetic
+  multi-file corpus testing (`tests/test_sharphound_corpus.py`):
+  - UTF-8 BOM-prefixed JSON category files (`utf-8-sig`)
+  - Empty category arrays (`"data": []`) and partial category archives
+  - Mixed-case SIDs, UPNs, `ObjectType` / `RightName` strings, and missing optional fields
+  - Explicit JSON `null` values in optional lists (`Members`, `Results`, `AllowedToDelegate`, `AllowedToAct`, `Aces`) treated as empty rather than counted as invalid records
+  - Dangling or unresolved SID references materialized deterministically with placeholder object types and explicit provenance
+  The `inspect` command labels `invalid_records` as records/entries skipped so the
+  distinction is visible to the operator. These checks establish bounded
+  handling against realistic synthetic SharpHound v5/v6 corpus fixtures, not
+  live AD lab captures.
 
 ## Diagnostic and local-output safety
 
