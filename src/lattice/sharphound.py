@@ -93,17 +93,23 @@ class ImportedCollection:
     metadata: dict[str, Any]
 
 
-def _safe_json_file(path: Path, *, maximum: int = MAX_COLLECTION_FILE) -> bytes:
+def _safe_json_file(path: Path, *, maximum: int | None = None) -> bytes:
+    limit = MAX_COLLECTION_FILE if maximum is None else maximum
     try:
         info = path.stat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise SharpHoundError("input must be a regular collection file under the size limit")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(path, flags)
         with os.fdopen(fd, "rb") as stream:
-            return stream.read(maximum + 1)
+            content = stream.read(limit + 1)
     except OSError as exc:
         raise SharpHoundError("unable to safely read collection file") from exc
+    if len(content) > limit:
+        # The file can grow between stat() and read(); never accept more than
+        # the configured bound because the size check was made before opening.
+        raise SharpHoundError("collection file exceeds size limit")
+    return content
 
 
 def _category_for_name(name: str) -> str | None:
@@ -303,7 +309,11 @@ def import_collection(source: str | Path) -> ImportedCollection:
             continue
         category = filename.removesuffix(".json")
         parsed = _parse_json(content)
-        if parsed["meta"].get("type") not in {category, category.removesuffix("s")}:
+        declared_category = parsed["meta"].get("type")
+        if not isinstance(declared_category, str) or declared_category not in {
+            category,
+            category.removesuffix("s"),
+        }:
             raise SharpHoundError("collection metadata category does not match its filename")
         versions.add(parsed["meta"]["version"])
         if isinstance(parsed["meta"].get("collected"), str):
@@ -318,6 +328,11 @@ def import_collection(source: str | Path) -> ImportedCollection:
             unsupported_fields += len(record.keys() - _MODELED_RECORD_FIELDS)
             properties = record.get("Properties")
             unconstrained_delegation = None
+            if properties is not None and not isinstance(properties, dict):
+                # A malformed optional block must not crash import or be treated
+                # as an empty block without a data-quality count.
+                invalid += 1
+                properties = None
             if isinstance(properties, dict):
                 unsupported_fields += len(properties.keys() - {"name", "unconstraineddelegation"})
                 candidate = properties.get("unconstraineddelegation")
@@ -328,16 +343,30 @@ def import_collection(source: str | Path) -> ImportedCollection:
                         invalid += 1
             object_id = record.get("ObjectIdentifier", record.get("ObjectId"))
             declared_type = record.get("ObjectType")
-            if isinstance(declared_type, str) and declared_type.lower() != kind:
-                invalid += 1
-                continue
+            if declared_type is not None:
+                if not isinstance(declared_type, str):
+                    invalid += 1
+                    continue
+                if declared_type.lower() != kind:
+                    invalid += 1
+                    continue
             if not isinstance(object_id, str) or not object_id or len(object_id) > 256:
                 invalid += 1
                 continue
-            name = record.get("Name")
-            if name is None and isinstance(properties, dict):
-                name = properties.get("name")
-            display_name = name if isinstance(name, str) and len(name) <= 1024 else None
+            display_name = None
+            for candidate_name in (
+                record.get("Name"),
+                properties.get("name") if isinstance(properties, dict) else None,
+            ):
+                if candidate_name is None:
+                    continue
+                if isinstance(candidate_name, str) and len(candidate_name) <= 1024:
+                    display_name = candidate_name
+                    break
+                # Names are display-only evidence; retain the object and count
+                # the malformed value rather than truncating it or dropping it
+                # without a trace.
+                invalid += 1
             object_record: dict[str, Any] = {
                 "id": object_id,
                 "type": kind,
@@ -352,7 +381,10 @@ def import_collection(source: str | Path) -> ImportedCollection:
             if existing_object is None:
                 objects[object_id] = object_record
             elif existing_object["type"] != kind:
+                # Do not derive memberships, ACEs, or other evidence from a
+                # record whose declared type contradicts the established type.
                 invalid += 1
+                continue
             else:
                 previous_flag = existing_object.get("unconstrained_delegation")
                 if (
@@ -365,7 +397,11 @@ def import_collection(source: str | Path) -> ImportedCollection:
                     existing_object["unconstrained_delegation"] = unconstrained_delegation
                 if display_name is not None:
                     existing_object.setdefault("name", display_name)
-            members = record.get("Members", [])
+            members = record.get("Members")
+            if members is not None and not isinstance(members, list):
+                if kind == "group":
+                    invalid += 1
+                members = None
             if kind == "group" and isinstance(members, list):
                 for member in members:
                     if not isinstance(member, dict):

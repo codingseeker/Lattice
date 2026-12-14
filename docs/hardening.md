@@ -63,6 +63,18 @@ with the `unsupported_input_type` diagnostic before their contents are read.
   count, and per-category digests) so the input identity remains verifiable.
   A normalized dataset that fails semantic validation is rejected before it is
   written, rather than imported and failing at analysis time.
+- SharpHound normalization fails closed on malformed modeled data. A non-string
+  `meta.type` is rejected instead of raising an uncaught type error; a
+  non-string record `ObjectType` or a contradictory duplicate object type is
+  counted and skipped instead of being coerced to the filename category; and a
+  record whose type conflicts with an established object type contributes no
+  memberships, ACEs, computer relationships, or delegation edges. Malformed
+  optional `Properties`, `Members`, ACE, computer-relationship, delegation, or
+  display-name values are counted in `invalid_records` and their evidence is
+  omitted; they are never truncated, guessed, or silently converted. The
+  `inspect` command labels the count as records/entries skipped so the
+  distinction is visible to the operator. This is bounded data-quality
+  reporting, not a claim that every real-world SharpHound variant is supported.
 
 ## Diagnostic and local-output safety
 

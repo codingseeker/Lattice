@@ -14,6 +14,7 @@ from lattice.input import validate_value
 from lattice.interop import (
     MEMBER_OF_EDGE_KIND,
     ExportError,
+    _validate_payload,
     build_opengraph_export,
     serialize_opengraph_export,
 )
@@ -211,6 +212,21 @@ def test_non_schema_1_datasets_are_rejected() -> None:
         build_opengraph_export(dataset.model_copy(update={"schema_version": "2.0"}))
 
 
+def test_non_membership_relationship_types_are_refused_not_reinterpreted() -> None:
+    dataset = _dataset(
+        relationships=[
+            {
+                "id": "R-1",
+                "source_id": "SYN-U",
+                "target_id": "SYN-G",
+                "type": "generic_all",
+            }
+        ]
+    )
+    with pytest.raises(ExportError, match="no OpenGraph kind mapping"):
+        build_opengraph_export(dataset)
+
+
 def test_payload_contract_invariants_hold_for_every_node_and_edge() -> None:
     payload = build_opengraph_export(_dataset())
     for node in payload["graph"]["nodes"]:
@@ -230,6 +246,40 @@ def test_output_size_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(reporting_module, "MAX_REPORT_BYTES", 1)
     with pytest.raises(reporting_module.ReportSizeError, match="output limit"):
         serialize_opengraph_export(_dataset())
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ([], "payload must be an object"),
+        ({"graph": {"nodes": "not-an-array", "edges": []}}, "must be arrays"),
+        ({"graph": {"nodes": [], "edges": "not-an-array"}}, "must be arrays"),
+        ({"graph": {"nodes": ["not-an-object"], "edges": []}}, "must be objects"),
+        ({"graph": {"nodes": [], "edges": ["not-an-object"]}}, "must be objects"),
+    ],
+    ids=["payload", "nodes", "edges", "node-entry", "edge-entry"],
+)
+def test_payload_contract_rejects_malformed_containers(payload: object, message: str) -> None:
+    with pytest.raises(ExportError, match=message):
+        _validate_payload(payload)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_payload_contract_rejects_non_finite_numeric_properties(value: float) -> None:
+    payload = {
+        "graph": {
+            "nodes": [
+                {
+                    "id": "NODE",
+                    "kinds": ["Lattice_User"],
+                    "properties": {"score": value},
+                }
+            ],
+            "edges": [],
+        }
+    }
+    with pytest.raises(ExportError, match="finite"):
+        _validate_payload(payload)
 
 
 def test_export_cli_writes_file_requires_force_and_streams_payload(

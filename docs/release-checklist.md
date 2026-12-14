@@ -347,3 +347,81 @@ commit, tag, push, publication, or deployment was performed.
   machines or runs.
 - **Commit state:** all changes remain uncommitted; commit grouping is awaiting
   explicit approval. No Milestone 3 work was started.
+
+## Phase 2 Track A — real-world ingest and interop hardening (2026-12-14)
+
+This track hardens the existing offline SharpHound and OpenGraph boundaries. It
+does not add live collection, BloodHound ingest, new relationship semantics, or
+a broader OpenGraph mapping. Verification used the repository `.venv` on CPython
+3.14.10 and a fresh CPython 3.14.6 wheel environment.
+
+- **Bug fixed — non-string metadata category:** `meta.type` values such as a
+  list or object previously escaped as a `TypeError`; they now produce a
+  bounded `SharpHoundError` before record processing.
+- **Bug fixed — malformed record type:** a non-string `ObjectType` is counted
+  and skipped instead of being silently treated as the filename category. A
+  record whose type contradicts an already-established object type is counted
+  and contributes no memberships, ACEs, computer relationships, or delegation
+  edges.
+- **Bug fixed — silent optional-field loss:** non-object `Properties`,
+  non-list `Members`, invalid `unconstraineddelegation` values, and malformed or
+  overlong display names are counted in `invalid_records` and omitted rather
+  than being silently treated as absent or truncated. The owning object
+  identity is retained where it is still unambiguous.
+- **Bounded source reads:** collection file reads now reject a file that grows
+  between the `stat()` check and the bounded read, instead of relying on the
+  pre-open size check alone.
+- **Interop validation:** the OpenGraph contract check now rejects non-object
+  payloads, non-array node/edge containers, non-object node/edge entries, and
+  non-finite numeric property values with `ExportError` instead of a Python
+  type error. The existing member-only export boundary is unchanged and remains
+  an explicit refusal, not an inferred mapping.
+- **Operator wording:** `lattice inspect` now reports `Invalid records/entries
+  skipped` and warns that invalid records or evidence entries were skipped,
+  because the counter covers both record-level and nested-evidence rejection.
+- **Docs:** [hardening.md](hardening.md) and
+  [interoperability.md](interoperability.md) record the fail-closed behavior and
+  the unchanged export scope.
+
+### Track A verification
+
+- **Focused tests:** `.venv/bin/python -m pytest -q
+  tests/test_workspace_import.py tests/test_interop.py
+  tests/test_release_remediation.py` → **58 passed**.
+- **Full suite:** `.venv/bin/python -m pytest -q` → **385 passed, 1 skipped**
+  (386 collected) in 1.82 s. The skip is the pre-existing privileged device-node
+  test at `tests/test_security_regressions.py:939`.
+- **Quality checks:** `ruff check .` → `All checks passed!`;
+  `ruff format --check .` → `51 files already formatted`; `mypy src` →
+  `Success: no issues found in 17 source files`; `pip check` → `No broken
+  requirements found`; `git diff --check` → exit 0.
+- **Scenarios:** `benchmarks/evaluate_scenarios.py` → exit 0. Structural 9 TP /
+  0 FP / 0 FN; membership-context 8 / 0 / 0; security-transition metrics remain
+  `not_evaluable`. Raw output in
+  `/tmp/opencode/lattice-track-a-scenarios.json` (outside the repository).
+- **Benchmark:** `PYTHONPATH=src benchmarks/benchmark_pipeline.py --sizes
+  100,1000,5000 --repeats 3` → exit 0. Six workloads, all complete and
+  untruncated, 10 paths / 10 findings / 0 known omitted candidates each, all
+  reports within the output limit. Largest star: 295.974 ms end-to-end median,
+  73,936 KiB peak RSS; largest branching: 324.722 ms, 74,856 KiB. Raw output in
+  `/tmp/opencode/lattice-track-a-benchmark.json` (outside the repository).
+  These are synthetic local measurements, not real-AD throughput claims.
+- **Packaging:** `uv build --out-dir /tmp/opencode/lattice-track-a-dist .`
+  produced a 95,991-byte wheel and 142,988-byte sdist. The wheel contains 17
+  package modules and five distribution files, with no tests, fixtures, or
+  local data. The sdist contains test sources only, as approved. A fresh
+  CPython 3.14.6 venv installed the wheel, `uv pip check` reported compatible
+  packages, and `lattice --version`, `lattice validate`, and `lattice export`
+  passed from outside the source tree.
+- **Compatibility:** schema 1.0 input, report schema 1.4, CLI subcommands, exit
+  codes, and the member-only OpenGraph export boundary are unchanged. New
+  rejection paths use the existing `SharpHoundError` / `ExportError` handling.
+- **Limitations:** these tests use authored synthetic SharpHound-shaped inputs,
+  not a representative real-AD export. Import remains limited to SharpHound
+  format versions 5 and 6 and the four supported categories. Live BloodHound CE
+  ingest remains unverified. The OpenGraph adapter still exports only
+  `member_of`; other supported relationship types are refused rather than
+  assigned an inferred edge kind. No new dependency, network behavior, database,
+  service, or GUI was added.
+- **Commit state:** Track A changes remain uncommitted pending explicit
+  approval. No Track B or Track C work was started.

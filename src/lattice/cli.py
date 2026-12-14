@@ -432,7 +432,7 @@ def inspect(dataset: str | None = None) -> None:
             )
     invalid_records = collection.get("invalid_records")
     unsupported_fields = collection.get("unsupported_fields")
-    typer.echo(f"Invalid records skipped: {metadata_count('invalid_records')}")
+    typer.echo(f"Invalid records/entries skipped: {metadata_count('invalid_records')}")
     typer.echo(f"Unsupported source fields discarded: {metadata_count('unsupported_fields')}")
     if (
         isinstance(invalid_records, int)
@@ -440,7 +440,7 @@ def inspect(dataset: str | None = None) -> None:
         and invalid_records
     ):
         typer.echo(
-            "Data quality warning: invalid records were skipped.",
+            "Data quality warning: invalid records or evidence entries were skipped.",
             err=True,
         )
     if (

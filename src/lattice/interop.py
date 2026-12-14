@@ -15,6 +15,7 @@ v9.8.0 (see ``docs/interoperability.md`` for sources and limits).
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
@@ -147,14 +148,23 @@ def _validate_payload(payload: dict[str, Any]) -> None:
     nodes require a non-empty string ``id`` and 1-3 ``kinds``; edges require
     ``start``/``end`` endpoint objects with a non-empty ``value``, optional
     ``kind`` matching ``^[A-Za-z0-9_]+$``, and ``match_by: "id"``; property
-    values must be primitives; the reserved ``objectid`` property and ``tag_``
-    kind prefix are never emitted.
+    values must be finite primitive scalars; the reserved ``objectid`` property
+    and ``tag_`` kind prefix are never emitted. Container shapes are checked so
+    malformed input raises ``ExportError`` rather than a Python type error.
     """
+    if not isinstance(payload, dict):
+        raise ExportError("export payload must be an object")
     graph = payload.get("graph")
     if not isinstance(graph, dict) or set(graph) != {"nodes", "edges"}:
         raise ExportError("export payload is missing the required graph/nodes/edges envelope")
+    nodes = graph["nodes"]
+    edges = graph["edges"]
+    if not isinstance(nodes, list) or not isinstance(edges, list):
+        raise ExportError("export payload nodes and edges must be arrays")
     node_ids: set[str] = set()
-    for node in graph["nodes"]:
+    for node in nodes:
+        if not isinstance(node, dict):
+            raise ExportError("node payload entries must be objects")
         if set(node) - {"id", "kinds", "properties"}:
             raise ExportError(f"node payload has unsupported fields: {sorted(node)}")
         node_id = node.get("id")
@@ -169,7 +179,9 @@ def _validate_payload(payload: dict[str, Any]) -> None:
         _validate_properties(node_id, node.get("properties"))
         for kind in kinds:
             _validate_kind(kind, node_id)
-    for edge in graph["edges"]:
+    for edge in edges:
+        if not isinstance(edge, dict):
+            raise ExportError("edge payload entries must be objects")
         if set(edge) - {"start", "end", "kind", "properties"}:
             raise ExportError("edge payload has unsupported fields")
         for endpoint_name in ("start", "end"):
@@ -207,6 +219,8 @@ def _validate_properties(owner: str, properties: Any) -> None:
             raise ExportError(f"property {owner!r} '{key}' uses the reserved 'objectid' key")
         if not isinstance(value, (str, bool, int, float)):
             raise ExportError(f"property {owner!r} '{key}': value is not a primitive")
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ExportError(f"property {owner!r} '{key}': value must be a finite number")
 
 
 _KIND_PATTERN = re.compile(r"^[A-Za-z0-9_]+$")

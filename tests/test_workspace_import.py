@@ -179,6 +179,153 @@ def test_latest_supported_format_version_six_is_detected(tmp_path: Path) -> None
     assert imported.metadata["source_version"] == "6"
 
 
+@pytest.mark.parametrize(
+    "declared_category",
+    [["users"], {"kind": "users"}, 5, True],
+    ids=["list", "object", "integer", "boolean"],
+)
+def test_import_rejects_non_string_metadata_category_without_crashing(
+    tmp_path: Path, declared_category: object
+) -> None:
+    source = tmp_path / "users.json"
+    source.write_text(
+        json.dumps({"meta": {"type": declared_category, "version": 5}, "data": []}),
+        encoding="utf-8",
+    )
+    with pytest.raises(SharpHoundError, match="metadata category"):
+        import_collection(source)
+
+
+def test_import_counts_non_string_object_type_instead_of_coercing_it(
+    tmp_path: Path,
+) -> None:
+    source = _category(
+        tmp_path / "typed_users.json",
+        "users",
+        [
+            {
+                "ObjectIdentifier": "S-1-5-21-100-200-300-1001",
+                "ObjectType": 7,
+                "Properties": {"name": "must not become a user"},
+            }
+        ],
+    )
+    imported = import_collection(source)
+    assert imported.dataset.objects == []
+    assert imported.metadata["invalid_records"] == 1
+
+
+def test_import_counts_malformed_optional_fields_without_silent_coercion(
+    tmp_path: Path,
+) -> None:
+    source = _category(
+        tmp_path / "optional_users.json",
+        "users",
+        [
+            {
+                "ObjectIdentifier": "S-1-5-21-100-200-300-1001",
+                "ObjectType": "user",
+                "Properties": "not-an-object",
+            },
+            {
+                "ObjectIdentifier": "S-1-5-21-100-200-300-1002",
+                "ObjectType": "user",
+                "Properties": {"name": "n" * 1025},
+            },
+            {
+                "ObjectIdentifier": "S-1-5-21-100-200-300-1003",
+                "ObjectType": "user",
+                "Properties": {"unconstraineddelegation": "true"},
+            },
+            {
+                "ObjectIdentifier": "S-1-5-21-100-200-300-1004",
+                "ObjectType": "user",
+                "Name": 42,
+            },
+        ],
+    )
+    imported = import_collection(source)
+    assert [item.id for item in imported.dataset.objects] == [
+        "S-1-5-21-100-200-300-1001",
+        "S-1-5-21-100-200-300-1002",
+        "S-1-5-21-100-200-300-1003",
+        "S-1-5-21-100-200-300-1004",
+    ]
+    assert all(item.name is None for item in imported.dataset.objects)
+    assert all(item.unconstrained_delegation is None for item in imported.dataset.objects)
+    assert imported.metadata["invalid_records"] == 4
+
+
+def test_import_counts_malformed_members_and_keeps_group_identity(tmp_path: Path) -> None:
+    first_group = "S-1-5-21-100-200-300-512"
+    second_group = "S-1-5-21-100-200-300-513"
+    member = "S-1-5-21-100-200-300-1001"
+    source = _category(
+        tmp_path / "members_groups.json",
+        "groups",
+        [
+            {
+                "ObjectIdentifier": first_group,
+                "ObjectType": "group",
+                "Members": "not-a-list",
+            },
+            {
+                "ObjectIdentifier": second_group,
+                "ObjectType": "group",
+                "Members": [
+                    {"MemberId": member, "MemberType": "User"},
+                    {"MemberId": [], "MemberType": "User"},
+                ],
+            },
+        ],
+    )
+    imported = import_collection(source)
+    assert {item.id for item in imported.dataset.objects} == {first_group, second_group, member}
+    assert [(item.source_id, item.target_id) for item in imported.dataset.relationships] == [
+        (member, second_group)
+    ]
+    assert imported.metadata["invalid_records"] == 2
+
+
+def test_import_does_not_derive_evidence_from_a_conflicting_duplicate_type(
+    tmp_path: Path,
+) -> None:
+    shared_id = "S-1-5-21-100-200-300-900"
+    member = "S-1-5-21-100-200-300-1001"
+    archive_path = tmp_path / "conflicting.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr(
+            "conflicting_domains.json",
+            json.dumps(
+                {
+                    "meta": {"type": "domains", "version": 5},
+                    "data": [{"ObjectIdentifier": shared_id, "ObjectType": "domain"}],
+                }
+            ),
+        )
+        archive.writestr(
+            "conflicting_groups.json",
+            json.dumps(
+                {
+                    "meta": {"type": "groups", "version": 5},
+                    "data": [
+                        {
+                            "ObjectIdentifier": shared_id,
+                            "ObjectType": "group",
+                            "Members": [{"MemberId": member, "MemberType": "User"}],
+                        }
+                    ],
+                }
+            ),
+        )
+    imported = import_collection(archive_path)
+    assert [(item.id, item.type.value) for item in imported.dataset.objects] == [
+        (shared_id, "domain")
+    ]
+    assert imported.dataset.relationships == []
+    assert imported.metadata["invalid_records"] == 1
+
+
 def test_import_preserves_each_supported_acl_right_as_typed_evidence(tmp_path: Path) -> None:
     rights = {
         "GenericAll": "generic_all",

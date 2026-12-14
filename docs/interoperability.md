@@ -31,7 +31,7 @@ The adapter targets **BloodHound CE v9.8.0 only**. The verification gate was clo
 | relationship `provenance` | edge property `lattice_provenance_json` | Deterministic canonical JSON text; absent provenance omits the property. |
 | parallel records (distinct IDs, same endpoints/type) | distinct edge entries | Distinct `lattice_relationship_id` properties keep the records distinguishable. |
 
-Node and edge entries are sorted (nodes by `id`; edges by `start`, `end`, `kind`, relationship ID) and the payload is serialized with stable key ordering, so identical input yields byte-identical output. Before writing, Lattice contract-checks the payload: nodes must have non-empty string IDs and one to three kinds; edges must resolve endpoints by ID against the exported nodes; edge kinds must match `^[A-Za-z0-9_]+$`; property values must be primitives; the reserved `objectid` property and the reserved `tag_` kind prefix are never emitted.
+Node and edge entries are sorted (nodes by `id`; edges by `start`, `end`, `kind`, relationship ID) and the payload is serialized with stable key ordering, so identical input yields byte-identical output. Before writing, Lattice contract-checks the payload: nodes and edges must be arrays of objects; nodes must have non-empty string IDs and one to three kinds; edges must resolve endpoints by ID against the exported nodes; edge kinds must match `^[A-Za-z0-9_]+$`; property values must be finite primitive scalars; the reserved `objectid` property and the reserved `tag_` kind prefix are never emitted. Malformed container shapes are rejected with an `ExportError` rather than escaping as an internal exception or producing a partially valid payload.
 
 ## Compatibility boundaries and known uncertainty
 

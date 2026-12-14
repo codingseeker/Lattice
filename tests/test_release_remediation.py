@@ -133,7 +133,7 @@ def test_inspect_tolerates_partial_collection_metadata(
     inspected = CliRunner().invoke(app, ["inspect"])
     assert inspected.exit_code == 0, inspected.output
     assert "Format: not provided vnot provided" in inspected.output
-    assert "Invalid records skipped: unknown" in inspected.output
+    assert "Invalid records/entries skipped: unknown" in inspected.output
     assert "Unsupported source fields discarded: unknown" in inspected.output
 
 
