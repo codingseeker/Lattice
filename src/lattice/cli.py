@@ -79,6 +79,7 @@ from lattice.rules import (
     evaluate_generic_all_permissions,
     evaluate_generic_write_permissions,
     evaluate_membership_transitions,
+    evaluate_unconstrained_delegation,
     evaluate_unmodeled_observations,
     evaluate_write_dacl_permissions,
     evaluate_write_owner_permissions,
@@ -1060,6 +1061,7 @@ def analyze(
             *evaluate_dcsync_permissions(validation.data),
         )
         computer_relationships = evaluate_computer_relationships(validation.data)
+        unconstrained_delegation = evaluate_unconstrained_delegation(validation.data)
         unmodeled = evaluate_unmodeled_observations(validation.data)
     except (AnalysisError, GraphBuildError, RuleEvaluationError) as exc:
         typer.echo(f"ERROR [{type(exc).__name__}]: {_escape_terminal_text(str(exc))}", err=True)
@@ -1076,8 +1078,8 @@ def analyze(
             _escape_terminal_text(
                 f"  {transition.rule.rule_id} v{transition.rule.version}: "
                 f"{transition.source_id} -> {transition.privilege_group} ({transition.target_id}); "
-                f"evidence={transition.relationship_id}. Current account state and token "
-                "are unverified."
+                f"evidence={','.join(transition.relationship_ids)}. Current account state and "
+                "token are unverified."
             )
         )
     typer.echo(f"Observed supported ACL ACEs requiring review: {len(permissions)}")
@@ -1101,6 +1103,18 @@ def analyze(
                 f"{relationship.source_id} -{relationship.rule.relationship_type}-> "
                 f"{relationship.target_id}; evidence={relationship.relationship_id}. "
                 "Current applicability is unverified."
+            )
+        )
+    typer.echo(
+        "Observed unconstrained-delegation properties requiring review: "
+        f"{len(unconstrained_delegation)}"
+    )
+    for property_evidence in unconstrained_delegation:
+        typer.echo(
+            _escape_terminal_text(
+                f"  {property_evidence.rule.rule_id} v{property_evidence.rule.version}: "
+                f"{property_evidence.object_id}; property={property_evidence.property_name}=true. "
+                "Account use and ticket exposure are unverified."
             )
         )
     typer.echo(

@@ -116,6 +116,25 @@ def test_member_of_requires_member_and_group_endpoint_types() -> None:
     assert any(item.location == "$.relationships[0].source_id" for item in wrong_source.errors)
 
 
+def test_unconstrained_delegation_outside_user_or_computer_scope_is_rejected() -> None:
+    result = validate_value(
+        _minimal(
+            objects=[
+                {"id": "SYN-U1", "type": "user"},
+                {
+                    "id": "SYN-G1",
+                    "type": "group",
+                    "unconstrained_delegation": True,
+                },
+            ]
+        )
+    )
+    assert not result.valid and result.data is None
+    assert [item.code for item in result.errors] == ["invalid_property_scope"]
+    assert "$.objects[1].unconstrained_delegation" in result.errors[0].location
+    assert "only supported on user or computer" in result.errors[0].message
+
+
 def test_computer_relationships_require_principal_and_computer_endpoints() -> None:
     base = _minimal(
         objects=[

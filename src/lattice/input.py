@@ -366,6 +366,7 @@ def _format_location(parts: tuple[object, ...]) -> str:
 
 def _semantic_diagnostics(dataset: DirectoryDataset) -> tuple[Diagnostic, ...]:
     errors: list[Diagnostic] = []
+    warnings: list[Diagnostic] = []
     object_ids: set[str] = set()
     objects_by_id: dict[str, DirectoryObject] = {}
     for index, item in enumerate(dataset.objects):
@@ -380,10 +381,21 @@ def _semantic_diagnostics(dataset: DirectoryDataset) -> tuple[Diagnostic, ...]:
             )
         object_ids.add(item.id)
         objects_by_id[item.id] = item
+        if item.unconstrained_delegation is not None and item.type.value not in {
+            "user",
+            "computer",
+        }:
+            errors.append(
+                Diagnostic(
+                    "invalid_property_scope",
+                    "error",
+                    f"$.objects[{index}].unconstrained_delegation",
+                    "unconstrained_delegation is only supported on user or computer objects",
+                )
+            )
 
     relationship_ids: set[str] = set()
     seen_relationships: set[tuple[str, str, str]] = set()
-    warnings: list[Diagnostic] = []
     for index, relationship in enumerate(dataset.relationships):
         base = f"$.relationships[{index}]"
         if relationship.id in relationship_ids:

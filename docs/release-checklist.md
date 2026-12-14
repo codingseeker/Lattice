@@ -423,5 +423,85 @@ a broader OpenGraph mapping. Verification used the repository `.venv` on CPython
   `member_of`; other supported relationship types are refused rather than
   assigned an inferred edge kind. No new dependency, network behavior, database,
   service, or GUI was added.
-- **Commit state:** Track A changes remain uncommitted pending explicit
-  approval. No Track B or Track C work was started.
+- **Commit state:** Track A was approved and committed as `2ece7f1`
+  (`fix: harden SharpHound ingest and OpenGraph validation`) on top of
+  `94ffa4d`. No tag or push was performed for Track A.
+
+## Phase 2 Track B — conservative rule and finding semantics (2026-12-14)
+
+This track tightens how accepted observations become findings. It does not add
+new relationship types, new graph traversal, live collection, databases, APIs,
+or AI-generated conclusions. Verification used the repository `.venv` on
+CPython 3.14.10 and a fresh CPython 3.14.6 wheel environment.
+
+- **Session principal scope:** `has_session` review rule is now version 1.1 and
+  models only user or computer sources. A group-sourced session record remains
+  valid input graph evidence but is outside the modeled principal scope; it is
+  reported as an outside-rule-scope observation and produces no
+  `computer_relationship_review` finding.
+- **Complete unmodeled reporting:** `evaluate_unmodeled_observations` now
+  reports every computer relationship whose source or target type falls outside
+  its review rule scope, in addition to ForceChangePassword and unpaired DCSync
+  cases, so a valid observation is never silently dropped.
+- **Delegation property scope:** `unconstrained_delegation` is a user/computer
+  account property. Semantic validation now rejects it on a group or domain
+  object with error `invalid_property_scope` instead of silently ignoring it.
+  The SharpHound importer already sets this property only on user and computer
+  records, so real imports are unaffected.
+- **Analyze parity:** `lattice analyze` now prints observed
+  unconstrained-delegation property evidence, matching `findings`, `report`, and
+  workspace views instead of omitting that evidence from the terminal summary.
+- **Full evidence chains:** the terminal privileged-membership summary prints
+  the complete ordered comma-separated relationship chain for nested membership
+  rather than only the final edge.
+- **Finding provenance:** `generate_findings` derives the membership-path rule
+  ID and version from `MEMBERSHIP_PATH_REVIEW_RULE` instead of duplicating a
+  hardcoded literal.
+- **Determinism and wording:** unconstrained-delegation evidence is sorted by
+  object ID, and computer-relationship findings use context-neutral priority
+  rationale rather than ACE-specific wording.
+- **Docs:** [relationship-semantics.md](relationship-semantics.md),
+  [reporting.md](reporting.md), and [data-model.md](data-model.md) record the
+  tightened scope and the fail-closed property rejection.
+
+### Track B verification
+
+- **Focused tests:** `.venv/bin/python -m pytest -q tests/test_rules.py
+  tests/test_input.py tests/test_release_remediation.py` → **139 passed**.
+- **Full suite:** `.venv/bin/python -m pytest -q` → **392 passed, 1 skipped**
+  (393 collected). The skip is the pre-existing privileged device-node test at
+  `tests/test_security_regressions.py:939`.
+- **Quality checks:** `ruff check .` → `All checks passed!`;
+  `ruff format --check .` → `51 files already formatted`; `mypy src` →
+  `Success: no issues found in 17 source files`; `pip check` → `No broken
+  requirements found`; `git diff --check` → exit 0.
+- **Scenarios:** `benchmarks/evaluate_scenarios.py` → exit 0. Structural 9 TP /
+  0 FP / 0 FN; membership-context 8 / 0 / 0; security-transition metrics remain
+  `not_evaluable`. Raw output in
+  `/tmp/opencode/lattice-track-b-scenarios.json` (outside the repository).
+- **Benchmark:** `PYTHONPATH=src benchmarks/benchmark_pipeline.py --sizes
+  100,1000,5000 --repeats 3` → exit 0. Six workloads, all complete and
+  untruncated, 10 paths / 10 findings / 0 known omitted candidates each, all
+  reports within the output limit. Largest star: 296.058 ms end-to-end median,
+  74,000 KiB peak RSS; largest branching: 312.343 ms, 74,760 KiB. Raw output in
+  `/tmp/opencode/lattice-track-b-benchmark.json` (outside the repository).
+  These are synthetic local measurements, not real-AD throughput claims.
+- **Packaging:** `uv build --out-dir /tmp/opencode/lattice-track-b-dist .`
+  produced a 96,439-byte wheel and 144,493-byte sdist. The wheel contains no
+  tests, fixtures, or local data. A fresh CPython 3.14.6 venv installed the
+  wheel; `uv pip check` reported compatible packages; `lattice --version`,
+  unconstrained-delegation `analyze`, group-session outside-scope reporting,
+  `invalid_property_scope` rejection (exit 2), and `lattice export` all passed
+  from outside the source tree.
+- **Compatibility:** JSON schema 1.0 format, report schema 1.4, CLI subcommands,
+  exit codes, and the member-only OpenGraph export boundary are unchanged. The
+  one deliberate input-tightening is the `invalid_property_scope` rejection;
+  it applies only to a property the importer never emits on non-account
+  objects, and it fails closed rather than discarding evidence silently.
+- **Limitations:** these tests use authored synthetic inputs, not a
+  representative real-AD export. Group-sourced sessions, primary-group
+  membership, effective token construction, effective permissions, ADCS, Group
+  Policy, and trust transitions remain unmodeled. No new dependency, network
+  behavior, database, service, or GUI was added.
+- **Commit state:** Track B changes remain uncommitted pending explicit
+  approval. No Track C work was started.

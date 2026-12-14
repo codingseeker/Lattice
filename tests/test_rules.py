@@ -1,5 +1,7 @@
 """Synthetic tests for the small, versioned AD membership rule catalogue."""
 
+import json
+
 from typer.testing import CliRunner
 
 from lattice.analysis import analyze_paths
@@ -19,6 +21,8 @@ from lattice.rules import (
     evaluate_force_change_password_permissions,
     evaluate_generic_write_permissions,
     evaluate_membership_transitions,
+    evaluate_unconstrained_delegation,
+    evaluate_unmodeled_observations,
     evaluate_write_dacl_permissions,
     evaluate_write_owner_permissions,
     list_rules,
@@ -421,3 +425,176 @@ def test_rules_cli_lists_and_explains_implemented_rule() -> None:
     assert listed.exit_code == 0 and rule.rule_id in listed.output
     assert shown.exit_code == 0 and "Prerequisites:" in shown.output
     assert runner.invoke(app, ["rules", "show", "UNKNOWN"]).exit_code == 2
+
+
+def test_rule_catalogue_has_unique_ids_and_complete_qualification_metadata() -> None:
+    rules = list_rules()
+    assert len({rule.rule_id for rule in rules}) == len(rules)
+    for rule in rules:
+        assert rule.rule_id.startswith("LATTICE-")
+        assert rule.version
+        assert rule.required_evidence
+        assert rule.prerequisites
+        assert rule.limitations
+        assert rule.security_implication
+        assert rule.reference.startswith("https://")
+
+
+def test_group_session_is_retained_but_outside_session_rule_scope(tmp_path) -> None:
+    group, computer = "SYN-GROUP-SESSION", "SYN-COMPUTER-SESSION"
+    raw = {
+        "schema_version": "1.0",
+        "objects": [
+            {"id": group, "type": "group"},
+            {"id": computer, "type": "computer"},
+        ],
+        "relationships": [
+            {
+                "id": "SYN-GROUP-SESSION-EDGE",
+                "source_id": group,
+                "target_id": computer,
+                "type": "has_session",
+            }
+        ],
+    }
+    validation = validate_value(raw)
+    assert validation.valid and validation.data is not None
+    dataset = validation.data
+
+    assert evaluate_computer_relationships(dataset) == ()
+    unmodeled = evaluate_unmodeled_observations(dataset)
+    assert len(unmodeled) == 1
+    assert unmodeled[0].relationship_type == "has_session"
+    assert "source scope" in unmodeled[0].reason
+    assert "no computer-relationship finding" in unmodeled[0].reason
+
+    report = build_report(
+        dataset,
+        analyze_paths(build_graph(dataset), group, [computer], mode="structural"),
+    )
+    assert not any(
+        item.category is FindingCategory.COMPUTER_RELATIONSHIP_REVIEW for item in report.findings
+    )
+    assert any("outside implemented rule scope" in item for item in report.warnings)
+
+    session_rule = next(rule for rule in list_rules() if rule.relationship_type == "has_session")
+    assert session_rule.version == "1.1"
+    assert "group" not in session_rule.source_types
+
+    source = tmp_path / "group_session.json"
+    source.write_text(json.dumps(raw), encoding="utf-8")
+    result = CliRunner().invoke(
+        app,
+        ["analyze", str(source), "--source", group, "--target", computer],
+    )
+    assert result.exit_code == 0, result.output
+    assert "outside implemented rule scope: 1" in result.output
+    assert "no computer-relationship finding was generated" in result.output
+
+
+def test_nested_privileged_membership_reports_the_full_evidence_chain(tmp_path) -> None:
+    raw = _dataset().model_dump(mode="json")
+    member_id = raw["objects"][0]["id"]
+    nested_group = "SYN-NESTED-EVIDENCE-GROUP"
+    raw["objects"].append({"id": nested_group, "type": "group"})
+    raw["relationships"] = [
+        {
+            "id": "SYN-USER-IN-NESTED-EVIDENCE",
+            "source_id": member_id,
+            "target_id": nested_group,
+            "type": "member_of",
+        },
+        {
+            "id": "SYN-NESTED-EVIDENCE-IN-ADMIN",
+            "source_id": nested_group,
+            "target_id": DOMAIN_ADMINS,
+            "type": "member_of",
+        },
+    ]
+    source = tmp_path / "nested_evidence.json"
+    source.write_text(json.dumps(raw), encoding="utf-8")
+    result = CliRunner().invoke(
+        app,
+        ["analyze", str(source), "--source", member_id, "--target", DOMAIN_ADMINS],
+    )
+    assert result.exit_code == 0, result.output
+    assert "evidence=SYN-USER-IN-NESTED-EVIDENCE,SYN-NESTED-EVIDENCE-IN-ADMIN" in result.output
+
+
+def test_analyze_reports_unconstrained_delegation_property_findings(tmp_path) -> None:
+    user, group = "SYN-DELEGATED-USER", "SYN-DELEGATED-GROUP"
+    raw = {
+        "schema_version": "1.0",
+        "objects": [
+            {"id": user, "type": "user", "unconstrained_delegation": True},
+            {"id": group, "type": "group"},
+        ],
+        "relationships": [
+            {
+                "id": "SYN-DELEGATED-MEMBERSHIP",
+                "source_id": user,
+                "target_id": group,
+                "type": "member_of",
+            }
+        ],
+    }
+    source = tmp_path / "unconstrained.json"
+    source.write_text(json.dumps(raw), encoding="utf-8")
+    result = CliRunner().invoke(
+        app,
+        ["analyze", str(source), "--source", user, "--target", group],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Observed unconstrained-delegation properties requiring review: 1" in result.output
+    assert "LATTICE-AD-DELEGATION-UNCONSTRAINED-001" in result.output
+    assert "property=unconstrained_delegation=true" in result.output
+
+
+def test_computer_relationship_priority_wording_is_not_ace_specific() -> None:
+    user, computer = "SYN-COMPUTER-CONTEXT-USER", "SYN-COMPUTER-CONTEXT-TARGET"
+    validation = validate_value(
+        {
+            "schema_version": "1.0",
+            "objects": [
+                {"id": user, "type": "user"},
+                {"id": computer, "type": "computer"},
+            ],
+            "relationships": [
+                {
+                    "id": "SYN-ADMIN-TO-CONTEXT",
+                    "source_id": user,
+                    "target_id": computer,
+                    "type": "admin_to",
+                }
+            ],
+        }
+    )
+    assert validation.valid and validation.data is not None
+    dataset = validation.data
+    report = build_report(
+        dataset,
+        analyze_paths(build_graph(dataset), user, [computer], mode="structural"),
+    )
+    finding = next(
+        item
+        for item in report.findings
+        if item.category is FindingCategory.COMPUTER_RELATIONSHIP_REVIEW
+    )
+    assert "ACE" not in finding.priority_rationale
+    assert "session context" in finding.priority_rationale
+
+
+def test_unconstrained_delegation_evidence_is_sorted_by_object_id() -> None:
+    validation = validate_value(
+        {
+            "schema_version": "1.0",
+            "objects": [
+                {"id": "SYN-DELEGATED-Z", "type": "user", "unconstrained_delegation": True},
+                {"id": "SYN-DELEGATED-A", "type": "computer", "unconstrained_delegation": True},
+            ],
+            "relationships": [],
+        }
+    )
+    assert validation.valid and validation.data is not None
+    evidence = evaluate_unconstrained_delegation(validation.data)
+    assert [item.object_id for item in evidence] == ["SYN-DELEGATED-A", "SYN-DELEGATED-Z"]

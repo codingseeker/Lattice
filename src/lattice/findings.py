@@ -12,6 +12,7 @@ from lattice.analysis import AnalysisMode, AnalysisPath, AnalysisResult
 from lattice.input import validate_value
 from lattice.models import DirectoryDataset
 from lattice.rules import (
+    MEMBERSHIP_PATH_REVIEW_RULE,
     PermissionEvidence,
     RuleEvaluationError,
     RuleEvidence,
@@ -380,8 +381,8 @@ def generate_findings(dataset: DirectoryDataset, result: AnalysisResult) -> list
         findings.append(
             Finding(
                 finding_id=finding_id,
-                rule_id="LATTICE-REVIEW-MEMBERSHIP-PATH-001",
-                rule_version="1.0",
+                rule_id=MEMBERSHIP_PATH_REVIEW_RULE.rule_id,
+                rule_version=MEMBERSHIP_PATH_REVIEW_RULE.version,
                 category=FindingCategory.MEMBERSHIP_PATH_REVIEW,
                 title="Membership relationship path requires context review",
                 explanation=(
@@ -674,8 +675,11 @@ def _generate_acl_permission_findings(
                 ),
                 priority=Priority.CONTEXT_REQUIRED,
                 priority_rationale=(
-                    "Validate the ACE and affected object's business context before assigning "
-                    "urgency."
+                    "Confirm the reported access or session context, account state, and "
+                    "business requirement before assigning urgency."
+                    if category is FindingCategory.COMPUTER_RELATIONSHIP_REVIEW
+                    else "Validate the ACE and affected object's business context before "
+                    "assigning urgency."
                 ),
                 recommendations=[
                     _computer_relationship_recommendation(evidence.rule.relationship_type)

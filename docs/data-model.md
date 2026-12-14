@@ -48,6 +48,7 @@ Examples:
 - A relationship targeting undeclared ID `G-9`: `dangling_reference` at that relationship's `.target_id`.
 - A second record with the same object ID: `duplicate_object_id` at the later `.id`.
 - A repeated source/target/type with a different record ID: warning; both records remain in the validated data.
+- `unconstrained_delegation` on a group or domain object: error `invalid_property_scope`; the property is only supported on user and computer objects.
 - A nested object as a metadata value: `schema_validation` errors at that metadata entry, for example `$.metadata.x` (union-branch and validator-wrapping suffixes are removed so the location is stable across interpreter runs).
 - An integer component longer than 4,096 digits (the digits before any fraction or exponent; fractional and exponent digits are not counted): `numeric_literal_too_long` before decoding. If CPython's integer-conversion guard (`PYTHONINTMAXSTRDIGITS`) is configured below 4,096 digits, an integer within the Lattice policy but above that lower guard is rejected by the interpreter, and the diagnostic identifies the configured interpreter limit rather than claiming the 4,096-digit policy was exceeded. A guard value of `0` disables the interpreter limit, leaving the 4,096-digit Lattice policy in effect.
 - Repeated JSON keys, malformed JSON, invalid UTF-8, unreadable files, or inputs over 10 MiB: fatal input diagnostics.

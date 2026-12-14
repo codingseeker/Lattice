@@ -499,11 +499,16 @@ _COMPUTER_RELATIONSHIP_SOURCE_TYPES: dict[str, tuple[str, ...]] = {
     for relationship_type in _COMPUTER_RELATIONSHIP_DETAILS
 }
 _COMPUTER_RELATIONSHIP_SOURCE_TYPES["allowed_to_delegate"] = ("user", "computer")
+# A group does not own an interactive or network logon session. A group source
+# is therefore retained as graph evidence but is outside the session rule's
+# modeled principal scope.
+_COMPUTER_RELATIONSHIP_SOURCE_TYPES["has_session"] = ("user", "computer")
+_COMPUTER_RELATIONSHIP_VERSIONS = {"has_session": "1.1"}
 
 COMPUTER_RELATIONSHIP_RULES = tuple(
     SecurityRule(
         rule_id=details[0],
-        version="1.0",
+        version=_COMPUTER_RELATIONSHIP_VERSIONS.get(relationship_type, "1.0"),
         title=details[1],
         source_types=_COMPUTER_RELATIONSHIP_SOURCE_TYPES[relationship_type],
         target_type="computer",
@@ -851,14 +856,19 @@ def evaluate_computer_relationships(dataset: DirectoryDataset) -> tuple[Permissi
 def evaluate_unconstrained_delegation(dataset: DirectoryDataset) -> tuple[PropertyEvidence, ...]:
     """Return explicit true unconstrained-delegation properties on user/computer objects."""
     return tuple(
-        PropertyEvidence(
-            rule=UNCONSTRAINED_DELEGATION_RULE,
-            object_id=item.id,
-            property_name="unconstrained_delegation",
+        sorted(
+            (
+                PropertyEvidence(
+                    rule=UNCONSTRAINED_DELEGATION_RULE,
+                    object_id=item.id,
+                    property_name="unconstrained_delegation",
+                )
+                for item in dataset.objects
+                if item.type.value in UNCONSTRAINED_DELEGATION_RULE.source_types
+                and item.unconstrained_delegation is True
+            ),
+            key=lambda evidence: evidence.object_id,
         )
-        for item in dataset.objects
-        if item.type.value in UNCONSTRAINED_DELEGATION_RULE.source_types
-        and item.unconstrained_delegation is True
     )
 
 
@@ -906,6 +916,40 @@ def evaluate_unmodeled_observations(dataset: DirectoryDataset) -> tuple[Unmodele
             ).add(relationship.type.value)
     observations: list[UnmodeledObservation] = []
     for relationship in dataset.relationships:
+        computer_rule = _COMPUTER_RULES_BY_TYPE.get(relationship.type.value)
+        if computer_rule is not None:
+            source = objects.get(relationship.source_id)
+            target = objects.get(relationship.target_id)
+            if source is not None and source.type.value not in computer_rule.source_types:
+                observations.append(
+                    UnmodeledObservation(
+                        relationship_id=relationship.id,
+                        relationship_type=relationship.type.value,
+                        source_id=relationship.source_id,
+                        target_id=relationship.target_id,
+                        reason=(
+                            f"source type {source.type.value!r} is outside the "
+                            f"{computer_rule.rule_id} source scope; no computer-relationship "
+                            "finding was generated"
+                        ),
+                    )
+                )
+                continue
+            if target is not None and target.type.value != computer_rule.target_type:
+                observations.append(
+                    UnmodeledObservation(
+                        relationship_id=relationship.id,
+                        relationship_type=relationship.type.value,
+                        source_id=relationship.source_id,
+                        target_id=relationship.target_id,
+                        reason=(
+                            f"target type {target.type.value!r} is outside the "
+                            f"{computer_rule.rule_id} target scope; no computer-relationship "
+                            "finding was generated"
+                        ),
+                    )
+                )
+                continue
         if relationship.type.value == "force_change_password":
             target = objects.get(relationship.target_id)
             if target is None or target.type.value not in {"user", "computer"}:
