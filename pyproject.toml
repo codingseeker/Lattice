@@ -51,3 +51,4 @@ select = ["E", "F", "I", "UP", "B", "S"]
 python_version = "3.11"
 strict = true
 mypy_path = "src"
+exclude = ["^build/", "^dist/"]
